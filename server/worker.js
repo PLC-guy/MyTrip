@@ -204,16 +204,28 @@ export default {
  * un giorno e l'altro, un link ancora scrivibile con il viaggio mezzo
  * cancellato (prova del 3/11/2026). Restituisce le cancellazioni fatte, o -1 se
  * il viaggio non è stato tolto del tutto.
+ *
+ * ⚠️ RIMOZIONE INTERROTTA (revisione del 15/11/2026, N4): se una cancellazione
+ * falliva (le 1000 al giorno di KV finite, un errore momentaneo) l'id era già
+ * chiuso, quindi il telefono non poteva riprovare (403) e il giro notturno non
+ * lo vedeva: il viaggio restava leggibile da chi aveva il link, per sempre.
+ * Ora il viaggio si segna «da finire» PRIMA di chiudere l'id: se il segno non
+ * riesce l'id è ancora aperto e il telefono riprova; se riesce, qualunque
+ * interruzione dopo la finisce il giro del giorno dopo. L'indice si cancella
+ * per primo e da solo: senza indice il link non dà più niente, e chi segue
+ * vede subito «non è più condiviso».
  */
 async function removeShare(env, id, budget) {
+  await counter(env).shareEnded(id, false)
   if ((await env.KV.get(`a/${id}`)) !== REVOKED) await env.KV.put(`a/${id}`, REVOKED)
-  let done = 0
+  if (budget < 1) return -1
+  await env.KV.delete(`${id}/m`)
+  let done = 1
   let cursor
   do {
     const page = await env.KV.list({ prefix: `${id}/`, cursor })
     if (done + page.keys.length > budget) {
       await Promise.all(page.keys.slice(0, Math.max(0, budget - done)).map((k) => env.KV.delete(k.name)))
-      await counter(env).shareEnded(id, false)
       return -1
     }
     await Promise.all(page.keys.map((k) => env.KV.delete(k.name)))
@@ -635,17 +647,39 @@ async function load() {
   if (!r.ok) { when.textContent = r.status === 403 ? 'Chiave non valida.' : 'Il server non risponde.'; return }
   const d = await r.json()
   const t = d.telefoni
-  const active = (n) => t.filter((x) => d.now - x.ultimo < n * DAY)
+  const active = (n, list = t) => list.filter((x) => d.now - x.ultimo < n * DAY)
   const m30 = active(30)
+  // I numeri principali contano solo le app installate: ogni installazione ha
+  // il suo codice e Safari non lo cancella. Le aperture nel browser sono a parte
+  // (di solito il passaggio prima di installare, Safari e app hanno memorie separate).
+  const app = t.filter((x) => x.modo === 'app')
   when.textContent = 'Aggiornato ' + fmt(d.now) + '. Ogni app si fa contare al massimo una volta al giorno, quando si apre.'
-  let h = '<h2>App in uso</h2><div class="grid">'
-  h += '<div class="box"><b>' + active(1).length + '</b>nelle ultime 24 ore</div>'
-  h += '<div class="box"><b>' + active(7).length + '</b>negli ultimi 7 giorni</div>'
-  h += '<div class="box"><b>' + m30.length + '</b>negli ultimi 30 giorni</div>'
-  h += '<div class="box"><b>' + t.length + '</b>viste in tutto</div>'
-  h += '<div class="box"><b>' + t.filter((x) => d.now - x.primo < 7 * DAY).length + '</b>nuove negli ultimi 7 giorni</div></div>'
+  let h = '<h2>App installate</h2><div class="grid">'
+  h += '<div class="box"><b>' + active(1, app).length + '</b>aperte nelle ultime 24 ore</div>'
+  h += '<div class="box"><b>' + active(7, app).length + '</b>aperte negli ultimi 7 giorni</div>'
+  h += '<div class="box"><b>' + active(30, app).length + '</b>aperte negli ultimi 30 giorni</div>'
+  h += '<div class="box"><b>' + app.length + '</b>viste in tutto</div>'
+  h += '<div class="box"><b>' + app.filter((x) => d.now - x.primo < 7 * DAY).length + '</b>nuove negli ultimi 7 giorni</div>'
+  h += '<div class="box"><b>' + active(30, t.filter((x) => x.modo !== 'app')).length + '</b>aperture solo nel browser negli ultimi 30 giorni</div></div>'
+  h += '<p class="small">Un’installazione conta una volta sola. Una persona conta due volte solo se cancella l’app e la installa di nuovo.</p>'
   h += '<h2>Ultimi 30 giorni, per versione</h2>' + rows(group(m30, (x) => x.versione))
   h += '<h2>Installata o nel browser</h2>' + rows(group(m30, (x) => (x.modo === 'app' ? 'installata' : 'nel browser') + ' · ' + x.sistema))
+  // Una riga per codice, in ordine di comparsa: due codici nati lo stesso giorno,
+  // uno nel browser e uno installato, sono quasi sempre la stessa persona.
+  h += '<h2>Una riga per app</h2>'
+  if (t.length) {
+    h += '<table><tr><th>#</th><th>Comparsa</th><th>Ultima volta</th><th>Come</th><th>Versione</th></tr>'
+    const sorted = t.slice().sort((a, b) => a.primo - b.primo)
+    sorted.forEach((x, n) => {
+      const away = d.now - x.ultimo >= 30 * DAY
+      // Solo un'indicazione, le righe restano tutte: aperta nel browser e,
+      // entro 2 minuti, installata sullo stesso sistema. Due persone che
+      // installano insieme darebbero lo stesso quadro, quindi non si accorpa.
+      const same = x.modo === 'app' ? [] : sorted.map((y, k) => (y.modo === 'app' && y.sistema === x.sistema && y.primo >= x.primo && y.primo - x.primo <= 2 * 60000 ? '#' + (k + 1) : '')).filter(Boolean)
+      h += '<tr' + (away ? ' class="small"' : '') + '><td>' + (n + 1) + '</td><td>' + fmt(x.primo) + '</td><td>' + fmt(x.ultimo) + '</td><td>' + (x.modo === 'app' ? 'installata' : 'nel browser') + ' · ' + esc(x.sistema) + (same.length ? '<br><span class="small">forse la stessa di ' + same.join(', ') + '</span>' : '') + '</td><td>' + esc(x.versione) + '</td></tr>'
+    })
+    h += '</table><p class="small">In grigio quelle non aperte negli ultimi 30 giorni. Safari e l’app installata hanno memorie separate, quindi chi apre il link in Safari e poi installa compare due volte. «Forse la stessa» vuol dire installata entro 2 minuti dall’apertura nel browser.</p>'
+  } else h += '<p class="small">Nessuna.</p>'
   h += '<h2>Viaggi condivisi adesso: ' + d.shares.length + '</h2>'
   if (d.shares.length) {
     h += '<table><tr><th>Codice</th><th>Foto</th><th>Notifiche</th><th>Ultimo aggiornamento</th></tr>'

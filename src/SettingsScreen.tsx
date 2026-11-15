@@ -82,7 +82,7 @@ function SettingsHome({ go }: { go: (r: Route) => void }) {
   }
   const [storage, setStorage] = useState<{ usage?: number; persisted?: boolean }>({})
   const counts = useLiveQuery(async () => ({ trips: await db.trips.count(), stops: await db.stops.count(), photos: await db.photos.count() }))
-  const keep = useLiveQuery(photosToKeep)
+  const keep = useLiveQuery(photosToKeep, [backup])
 
   useEffect(() => {
     void (async () => {

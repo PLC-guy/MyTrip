@@ -93,17 +93,31 @@ export async function applyUpdate(): Promise<void> {
   const registration = await navigator.serviceWorker.getRegistration()
   const waiting = registration?.waiting
   if (!waiting) {
-    await forceUpdate()
+    // ⚠️ Niente in attesa (revisione del 15/11/2026, N1): di solito la versione
+    // nuova ha già preso il posto, in ritardo rispetto ai 4 secondi qui sotto.
+    // I suoi file sono già salvati: basta ricaricare, e funziona anche senza
+    // rete. Prima si ripartiva dalla rete, e in aereo l'app non si apriva più.
+    if (navigator.serviceWorker.controller) location.reload()
+    else if (await reachable()) await forceUpdate()
+    else showBanner()
     return
   }
 
   let done = false
-  const reload = () => {
-    if (done) return
-    done = true
-    location.reload()
-  }
-  navigator.serviceWorker.addEventListener('controllerchange', reload, { once: true })
+  navigator.serviceWorker.addEventListener(
+    'controllerchange',
+    () => {
+      if (!done) {
+        done = true
+        location.reload()
+        return
+      }
+      // Cambio arrivato dopo l'attesa: si ricarica subito solo se sullo schermo
+      // c'è altro. Altrimenti lo fa il prossimo rientro, o il tocco sull'avviso.
+      if (document.hidden && !busy && sheetsOpen() === 0) location.reload()
+    },
+    { once: true },
+  )
   waiting.postMessage({ type: 'SKIP_WAITING' })
   window.setTimeout(() => {
     if (done) return
@@ -111,12 +125,28 @@ export async function applyUpdate(): Promise<void> {
     // ⚠️ Senza rete NON si riparte dalla rete (revisione di robustezza R5): la
     // pagina non si caricherebbe più finché la rete non torna. Resta la
     // versione di adesso, si riprova al prossimo rientro.
-    if (!navigator.onLine) {
-      showBanner()
-      return
-    }
-    void forceUpdate()
+    void reachable().then((ok) => (ok ? forceUpdate() : showBanner()))
   }, ATTESA_MS)
+}
+
+/**
+ * C'è davvero la rete? `navigator.onLine` su iPhone è vero anche con un Wi-Fi
+ * senza internet (albergo, aereo). Si chiede un file dell'app che non sta fra
+ * quelli salvati: risponde solo il sito vero.
+ */
+async function reachable(): Promise<boolean> {
+  if (!navigator.onLine) return false
+  // `AbortSignal.timeout` manca sotto iOS 16: l'attesa massima si fa a mano.
+  const stop = new AbortController()
+  const timer = window.setTimeout(() => stop.abort(), ATTESA_MS)
+  try {
+    const r = await fetch(`${import.meta.env.BASE_URL}sw.js`, { method: 'HEAD', cache: 'no-store', signal: stop.signal })
+    return r.ok
+  } catch {
+    return false
+  } finally {
+    window.clearTimeout(timer)
+  }
 }
 
 /**

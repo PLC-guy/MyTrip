@@ -524,35 +524,47 @@ async function writeImport(data: ParsedImport['data'], file: File, withShares: b
   const arrived = new Set<string>()
   await db.photos.where('stopId').anyOf(data.stops.filter((s) => !localStops.has(s.id)).map((s) => s.id)).eachKey((id) => void arrived.add(id as string))
 
+  // ⚠️ DUE STRADE PER LE TAPPE (revisione del 15/11/2026, N3)
+  // - `stops`: tappe di viaggi che qui non ci sono. Si scrivono alla fine, col
+  //   viaggio: un ripristino interrotto lascia solo foto senza viaggio, tolte
+  //   all'avvio (`dropOrphanPhotos`).
+  // - `live`: tappe di viaggi che ci sono GIÀ e che ricevono foto. Si scrivono
+  //   insieme a ogni gruppo di foto, nella stessa transazione. Prima andavano
+  //   alla fine anche loro: un'interruzione lasciava foto senza tappa (non si
+  //   vedevano, ma risultavano «già presenti») e tappe con centro e orari di
+  //   prima. Di ogni tappa si tengono solo posizione e ora delle foto, non le
+  //   miniature.
+  type Where = Pick<Photo, 'lat' | 'lon' | 'time' | 'taken'>
+  const where = (p: Where): Where => ({ lat: p.lat, lon: p.lon, time: p.time, taken: p.taken })
+  const inStop = async (id: string) => (await db.photos.where('stopId').equals(id).toArray()).map(where)
   const stops: Stop[] = []
+  const live = new Map<string, { stop: Stop; members: Where[] }>()
   for (const s of data.stops) {
     const fresh = freshByStop.get(s.id)
-    const cur = localStops.get(s.id)
-    if (!cur) {
-      const before = arrived.has(s.id) ? await db.photos.where('stopId').equals(s.id).toArray() : []
-      if (before.length || fresh) stops.push({ ...s, ...stopSummary([...before, ...(fresh ?? [])]) })
+    if (localStops.has(s.id)) {
+      if (fresh) live.set(s.id, { stop: s, members: await inStop(s.id) })
       continue
     }
-    if (!fresh) continue
-    const summary = stopSummary([...(await db.photos.where('stopId').equals(s.id).toArray()), ...fresh])
-    // Se la tappa ora comincia prima, il meteo va richiesto per la nuova ora.
-    stops.push({ ...cur, ...summary, ...(summary.first !== cur.first ? { weather: undefined, weatherDone: undefined } : {}) })
+    const before = arrived.has(s.id) ? await inStop(s.id) : []
+    if (!before.length && !fresh) continue
+    if (fresh && localTrips.has(s.tripId)) live.set(s.id, { stop: s, members: before })
+    else stops.push({ ...s, ...stopSummary([...before, ...(fresh ?? [])]) })
   }
   // Foto la cui tappa non è nel file né sul telefono: non avrebbero dove stare.
-  const placed = new Set([...stops.map((s) => s.id), ...localStops.keys()])
+  const placed = new Set([...stops.map((s) => s.id), ...live.keys(), ...localStops.keys()])
   const keptPhotos = photos.filter((p) => placed.has(p.stopId))
 
+  // Viaggi nuovi, e viaggi che ci sono già ma a cui mancano giorni del diario o notti.
   const trips: Trip[] = []
+  const fills: TripFile[] = []
   for (const t of data.trips) {
     const cur = localTrips.get(t.id)
     if (!cur) {
       trips.push({ ...t, coverImage: t.coverImage ? dataUrlToStored(t.coverImage) : undefined })
       continue
     }
-    const diary = { ...t.diary, ...cur.diary }
-    const nights = { ...t.nights, ...cur.nights }
-    const more = Object.keys(diary).length > Object.keys(cur.diary ?? {}).length || Object.keys(nights).length > Object.keys(cur.nights ?? {}).length
-    if (more) trips.push({ ...cur, diary, nights })
+    const missing = (file?: Record<string, unknown>, here?: Record<string, unknown>) => Object.keys(file ?? {}).some((day) => !(day in (here ?? {})))
+    if (missing(t.diary, cur.diary) || missing(t.nights, cur.nights)) fills.push(t)
   }
   const routes = (data.routes ?? []).filter((r) => !routeOwner.has(r.id))
 
@@ -573,18 +585,38 @@ async function writeImport(data: ParsedImport['data'], file: File, withShares: b
 
   // Gli id sono quelli dell'esportazione: se l'app li ha già mostrati, gli
   // indirizzi in memoria puntano alle immagini di prima.
-  forgetThumbs(trips.flatMap((t) => (!localTrips.has(t.id) && t.coverImageId ? [t.coverImageId] : [])))
+  forgetThumbs(trips.flatMap((t) => (t.coverImageId ? [t.coverImageId] : [])))
 
   // Prima le foto, a gruppi, rileggendo il file: solo le miniature da
-  // aggiungere passano dalla memoria, BATCH alla volta. Viaggi e tappe per
-  // ultimi: se il ripristino si interrompe (iOS chiude l'app) restano solo foto
-  // in più, che rifacendolo si ritrovano al loro posto (`arrived`).
+  // aggiungere passano dalla memoria, BATCH alla volta. Viaggi nuovi e le loro
+  // tappe per ultimi: se il ripristino si interrompe (iOS chiude l'app) restano
+  // solo foto in più, che rifacendolo si ritrovano al loro posto (`arrived`).
+  // Le tappe dei viaggi che ci sono già (`live`) entrano con le loro foto.
   const waiting = new Set(keptPhotos.map((p) => p.id))
   let batch: Photo[] = []
   let written = 0
   const flush = async () => {
     forgetThumbs(batch.map((p) => p.id))
-    await db.photos.bulkAdd(batch)
+    const touched = new Set<string>()
+    for (const p of batch) {
+      const entry = live.get(p.stopId)
+      if (!entry) continue
+      entry.members.push(where(p))
+      touched.add(p.stopId)
+    }
+    await db.transaction('rw', [db.photos, db.stops], async () => {
+      await db.photos.bulkAdd(batch)
+      for (const id of touched) {
+        const { stop, members } = live.get(id)!
+        const summary = stopSummary(members)
+        const cur = await db.stops.get(id)
+        // ⚠️ Una tappa che c'è già NON si riscrive (N2): cambiano solo centro e
+        // orari, il resto resta com'è in questo momento. Se ora comincia prima,
+        // il meteo va richiesto per la nuova ora.
+        if (cur) await db.stops.update(id, { ...summary, ...(summary.first !== cur.first ? { weather: undefined, weatherDone: undefined } : {}) })
+        else await db.stops.add({ ...stop, ...summary })
+      }
+    })
     written += batch.length
     batch = []
     onProgress?.(written, keptPhotos.length)
@@ -601,6 +633,15 @@ async function writeImport(data: ParsedImport['data'], file: File, withShares: b
 
   await db.transaction('rw', [db.trips, db.stops, db.routes, db.shares], async () => {
     await db.trips.bulkPut(trips)
+    // ⚠️ Un viaggio che c'è già NON si riscrive (revisione del 15/11/2026, N2).
+    // Prima si salvava la copia letta all'inizio: la copertina, che in lettura
+    // diventa un Blob, finiva così nell'archivio (regola «solo byte», db.ts), e
+    // una modifica fatta durante un ripristino lungo tornava indietro. `update`
+    // tocca solo diario e notti, uniti a quelli di questo momento.
+    for (const t of fills) {
+      const cur = await db.trips.get(t.id)
+      if (cur) await db.trips.update(t.id, { diary: { ...t.diary, ...cur.diary }, nights: { ...t.nights, ...cur.nights } })
+    }
     if (shares.length) await db.shares.bulkAdd(shares)
     if (data.kind === 'backup' && data.grouping) setGrouping(cleanGrouping(data.grouping))
     await db.stops.bulkPut(stops)
@@ -612,6 +653,6 @@ async function writeImport(data: ParsedImport['data'], file: File, withShares: b
     newTrips: data.trips.filter((t) => !localTrips.has(t.id)).length,
     photos: keptPhotos.length,
     present: data.photos.length - keptPhotos.length,
-    filled: trips.filter((t) => localTrips.has(t.id)).length,
+    filled: fills.length,
   }
 }

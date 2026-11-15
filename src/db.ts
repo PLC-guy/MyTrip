@@ -393,16 +393,28 @@ if (import.meta.env.DEV) {
  * vede, ma risulterebbero «già presenti» importando le stesse foto e
  * occuperebbero spazio. Solo chiavi, senza leggere le miniature. All'avvio
  * nessun ripristino è in corso; rifacendolo, le foto tornano.
+ *
+ * Lo stesso per le foto di una tappa che non c'è (revisione del 15/11/2026,
+ * N3): le lasciava un ripristino interrotto su un viaggio già presente, prima
+ * che le tappe si scrivessero insieme alle foto. In un viaggio seguito le
+ * riscarica il giro dopo.
  */
 export async function dropOrphanPhotos(): Promise<void> {
   // Una transazione sola: un viaggio creato nel frattempo non perde le sue foto.
-  await db.transaction('rw', db.trips, db.photos, async () => {
+  await db.transaction('rw', db.trips, db.stops, db.photos, async () => {
     const trips = new Set(await db.trips.toCollection().primaryKeys())
-    const orphans: string[] = []
+    const stops = new Set(await db.stops.toCollection().primaryKeys())
+    const orphans = new Set<string>()
     await db.photos.orderBy('tripId').eachKey((tripId, cursor) => {
-      if (!trips.has(tripId as string)) orphans.push(cursor.primaryKey as string)
+      if (!trips.has(tripId as string)) orphans.add(cursor.primaryKey as string)
     })
-    if (orphans.length) await db.photos.bulkDelete(orphans)
+    await db.photos.orderBy('stopId').eachKey((stopId, cursor) => {
+      if (!stops.has(stopId as string)) orphans.add(cursor.primaryKey as string)
+    })
+    if (orphans.size) {
+      forgetThumbs([...orphans])
+      await db.photos.bulkDelete([...orphans])
+    }
   })
 }
 

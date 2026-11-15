@@ -61,7 +61,8 @@ export default function HomeScreen({ go, follow }: { go: (r: Route) => void; fol
   const [following, setFollowing] = useState<string | undefined>(follow)
   const [backingUp, setBackingUp] = useState(false)
   const backup = useBackupState()
-  const photoCount = useLiveQuery(photosToKeep)
+  // Il conto dipende anche dall'ultimo backup (viaggi seguiti già nel file).
+  const photoCount = useLiveQuery(photosToKeep, [backup])
   const due = photoCount != null && backupDue(backup, photoCount)
   const ended = useLiveQuery(() => endedSinceBackup(backup), [backup.at]) ?? []
   // Il motivo si dice solo quando il backup non è vecchio: altrimenti basta l'età.
