@@ -23,7 +23,10 @@ import { setBusy } from './update'
  * - ⚠️ Niente invio in sottofondo su iOS: le novità partono con l'app aperta;
  *   senza rete si riprova al ritorno della connessione o al prossimo avvio.
  */
-export const SYNC_URL = 'https://mytrip-sync.mytrip-viaggi.workers.dev'
+// ⚠️ Solo per le prove in locale (`wrangler dev`): con `VITE_SYNC_URL` il server
+// di sviluppo parla con un server finto, e i dati di prova non arrivano mai a
+// quello vero. Nella versione pubblicata la variabile non c'è.
+export const SYNC_URL: string = import.meta.env.VITE_SYNC_URL ?? 'https://mytrip-sync.mytrip-viaggi.workers.dev'
 
 type PhotoMeta = Omit<Photo, 'thumb'> & { size: number }
 interface Index {

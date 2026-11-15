@@ -1,21 +1,44 @@
 /**
- * SERVER DEI VIAGGI CONDIVISI IN DIRETTA (Cloudflare Worker + Workers KV)
+ * SERVER DEI VIAGGI CONDIVISI IN DIRETTA (Cloudflare Worker + Durable Objects)
  *
  * Serve solo ai viaggi che l'utente decide di condividere: chi viaggia carica le
  * novità, chi segue le scarica. ⚠️ Il server non può leggere niente: l'app cifra
  * tutto prima di caricarlo (AES-GCM, `src/crypt.ts`) e la chiave sta solo nel
  * link dato a chi segue, dopo il «#», che non arriva mai qui.
  *
- * Per ogni viaggio condiviso (id casuale di 22 caratteri):
- *   <id>/m        indice cifrato: viaggio, tappe, percorsi, elenco delle foto
- *   <id>/p/<foto> miniatura cifrata, una per foto
- *   <id>/subs     telefoni che seguono con le notifiche attive (vedi sotto)
- *   a/<id>        impronta (SHA-256) del permesso di scrittura
- *   subs-index    viaggi con almeno un'iscrizione alle notifiche
+ * UN ARCHIVIO PER VIAGGIO (15/11/2026, fase 1 del server nuovo)
+ * Ogni viaggio condiviso (id casuale di 22 caratteri) ha un suo Durable Object
+ * (`Viaggio`, archivio SQLite) con dentro tutto ciò che lo riguarda:
+ *   stato     impronta (SHA-256) del permesso di scrittura, versione dell'indice,
+ *             chiuso o no
+ *   pezzi     `m` = indice cifrato (viaggio, tappe, percorsi, elenco delle foto),
+ *             `p/<foto>` = miniatura cifrata, una per foto
+ *   iscritti  telefoni che seguono con le notifiche attive, una riga ciascuno
+ * Prima stava tutto in Workers KV, che non ha transazioni e nel piano gratuito
+ * dà 1000 scritture e 1000 cancellazioni al giorno. Da lì venivano tre difetti
+ * della revisione di robustezza del 2/11/2026:
+ * - D4: «Smetti di condividere» cancellava le chiavi una per una e con molte
+ *   foto non finiva. Ora è una sola operazione dentro l'archivio del viaggio.
+ * - D5: le prime 4 foto in parallelo scrivevano insieme la stessa chiave. Ora
+ *   un viaggio riceve una richiesta alla volta.
+ * - D6: tutte le iscrizioni alle notifiche in una chiave sola, riscritta da
+ *   quattro parti: un'iscrizione nuova poteva sparire. Ora una riga per
+ *   telefono, e i riepiloghi li manda la sveglia del viaggio (`alarm`) invece
+ *   di un elenco generale.
+ * L'interfaccia verso l'app è la stessa di prima: l'app non è cambiata.
  *
  * Leggere: chiunque conosca l'id (inutile senza la chiave). Scrivere e
  * cancellare: solo con il permesso di scrittura, che resta sul telefono di chi
  * viaggia. Il primo caricamento registra l'impronta del permesso.
+ *
+ * ⚠️ PASSAGGIO DA KV (`fromKV`): un viaggio condiviso col server di prima passa
+ * nell'archivio nuovo la prima volta che qualcuno lo tocca, con lo stesso id e
+ * lo stesso link: chi segue non deve fare niente. Passano subito permesso,
+ * indice e iscrizioni. Le foto restano elencate in `in_kv` e si leggono ancora
+ * da KV, poi la sveglia del viaggio le porta qui a gruppi. Al primo giro del
+ * cron un censimento fa passare tutti i viaggi ancora aperti. Le copie in KV
+ * dei viaggi aperti NON si cancellano (servono se si dovesse tornare al server
+ * di prima): si toglieranno in una fase successiva.
  *
  * NOTIFICHE (Web Push, idea dell'utente del 30/10/2026): chi segue sceglie «a
  * ogni novità» o «una al giorno» all'ora che vuole. Chi viaggia, dopo aver
@@ -24,29 +47,38 @@
  * inoltra subito o nel riepilogo. Lo decifra il telefono che lo riceve
  * (`public/push-sw.js`). Chiave privata VAPID: segreto `VAPID_JWK` del Worker.
  *
- * ⚠️ Piano gratuito di Workers KV: 1000 scritture e 1000 cancellazioni al giorno,
- * 100.000 letture, 1 GB. Oltre, il servizio risponde con un errore fino al giorno
- * dopo: l'app riprova da sola.
+ * ⚠️ Piano gratuito dei Durable Objects (per tutto l'account, contatore
+ * compreso): 100.000 richieste e 100.000 righe scritte al giorno, 5 milioni di
+ * righe lette, 5 GB in tutto e 1 GB per archivio. Oltre, le operazioni
+ * falliscono fino alla mezzanotte di Greenwich: l'app riprova da sola. Per
+ * questo le righe lette si tengono basse (conteggi in memoria, niente
+ * scansioni a ogni richiesta) e ci sono dei tetti (`MAX_PHOTOS`, `MAX_BYTES`,
+ * `NEW_SHARES_DAY`, `PING_NEW_DAY`).
  *
- * SICUREZZA (revisione del 1/11/2026):
- * - S9: «Smetti di condividere» non libera l'id: `a/<id>` diventa REVOKED per
- *   sempre, così chi aveva il vecchio link non può riprenderselo e mandare un
- *   viaggio falso (o vuoto) a chi seguiva.
- * - S3: limite di richieste per indirizzo IP (binding `RL`, Rate Limiting dei
- *   Workers). ⚠️ È un filtro largo, non una difesa completa: con le 1000
- *   scritture al giorno di KV, chi vuole può comunque esaurirle in poco tempo.
- *   La difesa vera è un magazzino con quote più alte (da valutare con i viaggi
- *   insieme).
+ * SICUREZZA (revisioni del 1/11 e del 15/11/2026):
+ * - S9: «Smetti di condividere» non libera l'id: l'archivio resta segnato come
+ *   chiuso per sempre, così chi aveva il vecchio link non può riprenderselo e
+ *   mandare un viaggio falso (o vuoto) a chi seguiva. L'impronta del permesso
+ *   resta: «Smetti di condividere» si può ripetere, e una chiusura rimasta a
+ *   metà si finisce riprovando (prima rispondeva 403).
+ * - S3: limite di richieste per indirizzo IP (binding `RL`). ⚠️ È un filtro
+ *   largo, non una difesa completa.
  * - S4: iscrizioni alle notifiche controllate (al massimo SUBS_MAX per viaggio,
  *   solo servizi push veri, campi di lunghezza fissa) e coda tenuta se l'invio
  *   non riesce per un problema momentaneo.
+ * - K1: `POST /ping` ha un limite per indirizzo tutto suo (`RLP`) e un tetto ai
+ *   codici nuovi; il controllo di salute fa anche una scrittura; la scadenza
+ *   dei link conta i giorni in cui il server ha funzionato (vedi SCADENZA).
+ * - K2: niente più lettura di una chiave per ogni id mai creato. Viaggi aperti
+ *   e chiusi stanno nel contatore.
  *
  * CONTEGGIO E PAGINA DI STATO (richiesta dell'utente, 2/11/2026, fase di prova):
  * - `POST /ping`: ogni app manda una volta al giorno un codice casuale, la
  *   versione, se è installata e il sistema (`src/ping.ts`). Niente dati dei
  *   viaggi. Si contano i codici diversi.
- * - Conteggi e date delle condivisioni stanno in un Durable Object
- *   (`Contatore`, archivio SQLite): non consumano le scritture di KV.
+ * - Conteggi e date delle condivisioni stanno in un Durable Object a parte
+ *   (`Contatore`), uno solo per tutto il server: è anche l'elenco dei viaggi
+ *   condivisi, perché gli archivi dei viaggi non si possono elencare.
  * - `GET /stato`: pagina per l'utente, protetta dal segreto `ADMIN_KEY` del
  *   Worker. La chiave va dopo il «#» del link (non arriva al server) e la
  *   pagina la manda in un'intestazione a `GET /stato/dati`. Senza il segreto
@@ -64,12 +96,31 @@ const GAP_MS = 15 * 60_000
 /** Messaggi tenuti in coda per iscritto: bastano per un riepilogo, stanno in una notifica. */
 const QUEUE_MAX = 12
 const VAPID_SUBJECT = 'https://plc-guy.github.io/MyTrip/'
-/** Segno al posto dell'impronta del permesso: viaggio condiviso e poi revocato. */
+/** In KV, al posto dell'impronta del permesso: viaggio condiviso e poi revocato col server di prima. */
 const REVOKED = 'revocato'
 /** Telefoni che possono seguire un viaggio con le notifiche attive. */
 const SUBS_MAX = 20
 /** Servizi push veri (Apple, Google, Mozilla, Microsoft): solo verso questi si mandano notifiche. */
 const PUSH_HOSTS = [/^web\.push\.apple\.com$/, /^fcm\.googleapis\.com$/, /^updates\.push\.services\.mozilla\.com$/, /\.notify\.windows\.com$/]
+
+/**
+ * Un pezzo si salva a fette: una riga dell'archivio ha un peso massimo (2 MB o
+ * 8 MB secondo la pagina della documentazione), l'indice può arrivare a 8 MB.
+ */
+const SLICE = 1_000_000
+/** Tetti per viaggio: miniature (copertina compresa) e peso. Un archivio gratuito tiene 1 GB. */
+const MAX_PHOTOS = 3000
+const MAX_BYTES = 800_000_000
+/** Viaggi condivisi nuovi in un giorno, in tutto: chi inventa id non riempie l'archivio. */
+const NEW_SHARES_DAY = 100
+/** Codici nuovi di `/ping` in un giorno e in tutto: oltre si risponde «ok» senza scrivere (K1). */
+const PING_NEW_DAY = 200
+const PING_TOTAL = 5000
+/** Foto portate da KV a ogni sveglia, e ogni quanto. */
+const MOVE_PHOTOS = 20
+const MOVE_MS = 30_000
+/** Il viaggio sta vicino a chi segue da casa: chi viaggia carica da lontano, ma senza fretta. */
+const WHERE_HINT = 'weur'
 
 /** Errore con il suo codice HTTP, da mostrare senza dettagli interni. */
 class Refused extends Error {
@@ -79,16 +130,28 @@ class Refused extends Error {
   }
 }
 
+/** Risposte degli archivi dei viaggi: `[codice]` o `[codice, testo]`. */
+const TEXTS = { 200: 'ok', 403: 'non autorizzato', 404: 'non trovato', 413: 'troppo grande', 429: 'troppe richieste' }
+/** Solo fra Worker e archivio: «questo id non esiste, per scrivere va creato». */
+const TO_CREATE = 449
+
 /**
- * Limite per indirizzo IP (filtro largo: vedi in cima). Senza il binding `RL`
- * (per esempio in locale) non limita niente.
+ * Limite per indirizzo IP (filtro largo: vedi in cima). Senza il binding (per
+ * esempio in locale) non limita niente.
  */
-async function tooMany(env, req, what) {
-  if (!env.RL) return false
-  const ip = req.headers.get('CF-Connecting-IP') ?? 'sconosciuto'
-  const { success } = await env.RL.limit({ key: `${what}:${ip}` })
+async function tooMany(limiter, key) {
+  if (!limiter) return false
+  const { success } = await limiter.limit({ key })
   return !success
 }
+
+const bearer = (req) => {
+  const header = req.headers.get('Authorization')
+  return header?.startsWith('Bearer ') ? header.slice(7) : ''
+}
+
+/** L'archivio di un viaggio condiviso. */
+const tripOf = (env, id) => env.VIAGGI.get(env.VIAGGI.idFromName(id), { locationHint: WHERE_HINT })
 
 export default {
   async fetch(req, env, ctx) {
@@ -101,16 +164,20 @@ export default {
       Vary: 'Origin',
     }
     const reply = (body, status = 200, extra = {}) => new Response(body, { status, headers: { ...cors, 'Cache-Control': 'no-store', ...extra } })
+    const answer = ([status, text]) => reply(text ?? TEXTS[status] ?? 'errore', status)
     if (req.method === 'OPTIONS') return reply(null, 204)
 
     const path = new URL(req.url).pathname
+    const ip = req.headers.get('CF-Connecting-IP') ?? 'sconosciuto'
     try {
       let m
-      if (req.method !== 'GET' && (await tooMany(env, req, 'w'))) return reply('troppe richieste', 429)
+      if (req.method !== 'GET' && (await tooMany(env.RL, `w:${ip}`))) return reply('troppe richieste', 429)
       if (path === '/ping' && req.method === 'POST') {
+        // Un telefono manda un segnale al giorno: il limite per indirizzo è stretto (K1).
+        if (await tooMany(env.RLP, ip)) return reply('troppe richieste', 429)
         const t = await req.json().catch(() => null)
         if (!validPing(t)) return reply('non valido', 400)
-        await counter(env).ping(t)
+        await counter(env).ping(t.i, t.v, t.m, t.o)
         return reply('ok')
       }
       if (path === '/stato' && req.method === 'GET') return env.ADMIN_KEY ? new Response(STATO_HTML, { headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' } }) : reply('non trovato', 404)
@@ -118,61 +185,53 @@ export default {
         if (!env.ADMIN_KEY || !(await sameSecret(req.headers.get('Authorization') ?? '', `Bearer ${env.ADMIN_KEY}`))) return reply('non autorizzato', 403)
         return reply(JSON.stringify(await statusReport(env)), 200, { 'Content-Type': 'application/json' })
       }
-      if ((m = new RegExp(`^/s/${ID}/sub$`).exec(path)) && req.method === 'POST') return reply(await subscribe(env, m[1], await req.json()))
-      if ((m = new RegExp(`^/s/${ID}/sub/([A-Za-z0-9_-]{43})$`).exec(path)) && req.method === 'DELETE') return reply(await unsubscribe(env, m[1], m[2]))
+      if ((m = new RegExp(`^/s/${ID}/sub$`).exec(path)) && req.method === 'POST') return answer(await tripOf(env, m[1]).subscribe(m[1], await validSub(await req.json())))
+      if ((m = new RegExp(`^/s/${ID}/sub/([A-Za-z0-9_-]{43})$`).exec(path)) && req.method === 'DELETE') return answer(await tripOf(env, m[1]).unsubscribe(m[1], m[2]))
       // «Ci sono ancora» del telefono che condivide (vedi SCADENZA più sotto).
       if ((m = new RegExp(`^/s/${ID}/vivo$`).exec(path)) && req.method === 'POST') {
-        if (!(await checkAuth(env, m[1], req.headers.get('Authorization'), false))) return reply('non autorizzato', 403)
+        if (!(await tripOf(env, m[1]).allowed(m[1], bearer(req)))) return reply('non autorizzato', 403)
         await counter(env).shareSeen(m[1])
         return reply('ok')
       }
       if ((m = new RegExp(`^/s/${ID}/n$`).exec(path)) && req.method === 'POST') {
-        if (!(await checkAuth(env, m[1], req.headers.get('Authorization'), false))) return reply('non autorizzato', 403)
         const { c } = await req.json()
         if (typeof c !== 'string' || c.length > 600) return reply('messaggio non valido', 400)
-        return reply(await notify(env, m[1], c))
+        return answer(await tripOf(env, m[1]).notify(m[1], bearer(req), c))
       }
 
       const match = new RegExp(`^/s/${ID}(?:/(m|v|p/([A-Za-z0-9-]{1,64})))?$`).exec(path)
       if (!match) return reply('non trovato', 404)
       const [, id, part, photo] = match
-      const key = part === 'v' ? `${id}/m` : part ? `${id}/${part}` : undefined
+      const trip = tripOf(env, id)
 
       if (req.method === 'GET') {
-        if (!key) return reply('non trovato', 404)
+        if (!part) return reply('non trovato', 404)
         if (part === 'v') {
           // Solo la versione dell'indice: chi segue la chiede spesso, l'indice intero solo se è cambiato.
-          const { value, metadata } = await env.KV.getWithMetadata(key, 'stream')
-          await value?.cancel()
-          return value ? reply(metadata?.v ?? '0', 200, { 'Content-Type': 'text/plain' }) : reply('non trovato', 404)
+          const v = await trip.version(id)
+          return v === null ? reply('non trovato', 404) : reply(v, 200, { 'Content-Type': 'text/plain' })
         }
-        const value = await env.KV.get(key, 'arrayBuffer')
+        const value = await trip.read(id, part)
         return value ? reply(value, 200, { 'Content-Type': 'application/octet-stream' }) : reply('non trovato', 404)
       }
 
       if (req.method !== 'PUT' && req.method !== 'DELETE') return reply('metodo non ammesso', 405)
-      if (req.method === 'PUT' && !(await env.KV.get(`a/${id}`)) && (await tooMany(env, req, 'nuovo'))) return reply('troppe richieste', 429)
-      const auth = await checkAuth(env, id, req.headers.get('Authorization'), req.method === 'PUT')
-      if (!auth) return reply('non autorizzato', 403)
 
       if (req.method === 'PUT') {
-        if (!key || part === 'v') return reply('non trovato', 404)
+        if (!part || part === 'v') return reply('non trovato', 404)
         const body = await req.arrayBuffer()
         if (body.byteLength > (photo ? MAX_PHOTO : MAX_INDEX)) return reply('troppo grande', 413)
         const version = req.headers.get('X-Version') ?? String(Date.now())
-        await env.KV.put(key, body, part === 'm' ? { metadata: { v: version } } : undefined)
-        // Data dell'ultimo aggiornamento, per la pagina di stato (non blocca la risposta).
-        if (part === 'm') ctx.waitUntil(counter(env).shareSeen(id).catch(() => {}))
-        return reply('ok')
+        let done = await trip.write(id, part, body, bearer(req), version, false)
+        // Id mai visto: il viaggio nasce adesso, con un limite a parte per indirizzo.
+        if (done[0] === TO_CREATE) done = (await tooMany(env.RL, `nuovo:${ip}`)) ? [429] : await trip.write(id, part, body, bearer(req), version, true)
+        // Data dell'ultimo aggiornamento, per la scadenza e la pagina di stato (non blocca la risposta).
+        if (done[0] === 200 && part === 'm') ctx.waitUntil(counter(env).shareSeen(id).catch(() => {}))
+        return answer(done)
       }
 
       // DELETE di una foto, oppure dell'intero viaggio condiviso (iscrizioni comprese).
-      if (key) {
-        await env.KV.delete(key)
-        return reply('ok')
-      }
-      await removeShare(env, id, Infinity)
-      return reply('ok')
+      return answer(part && part !== 'v' ? await trip.remove(id, part, bearer(req)) : part ? [404] : await trip.close(id, bearer(req)))
     } catch (e) {
       // Niente dettagli interni nella risposta.
       if (e instanceof Refused) return reply(e.message, e.status)
@@ -180,15 +239,20 @@ export default {
     }
   },
 
-  /** Ogni 15 minuti: riepiloghi giornalieri all'ora scelta e novità rimaste in attesa. */
+  /**
+   * Ogni 15 minuti. I riepiloghi delle notifiche non passano più di qui: li
+   * manda la sveglia di ogni viaggio.
+   */
   async scheduled(event, env) {
     let problem
     try {
-      await sendSummaries(env)
-      // Una volta al giorno, alle 3 (ora di Greenwich).
+      await firstCensus(env)
       const at = new Date(event.scheduledTime)
+      // Una volta al giorno, alle 3 (ora di Greenwich).
       if (at.getUTCHours() === 3 && at.getUTCMinutes() < 15) await expireShares(env)
       await counter(env).alive()
+      // Ultimo giro della giornata andato bene fin qui: oggi il server ha funzionato.
+      if (at.getUTCHours() === 23 && at.getUTCMinutes() >= 45) await counter(env).goodDay()
     } catch (e) {
       problem = e
     }
@@ -197,30 +261,425 @@ export default {
 }
 
 /**
- * Toglie dal server un viaggio condiviso (iscrizioni comprese). PRIMA si chiude
- * l'id per sempre (S9: nessuno può ricrearlo), poi si cancella. Al massimo
- * `budget` cancellazioni: se non bastano, il resto lo finisce il giro del
- * giorno dopo (`da_pulire` nel contatore). ⚠️ Chiudere per ultimo lasciava, fra
- * un giorno e l'altro, un link ancora scrivibile con il viaggio mezzo
- * cancellato (prova del 3/11/2026). Restituisce le cancellazioni fatte, o -1 se
- * il viaggio non è stato tolto del tutto.
+ * L'ARCHIVIO DI UN VIAGGIO CONDIVISO
  *
- * ⚠️ RIMOZIONE INTERROTTA (revisione del 15/11/2026, N4): se una cancellazione
- * falliva (le 1000 al giorno di KV finite, un errore momentaneo) l'id era già
- * chiuso, quindi il telefono non poteva riprovare (403) e il giro notturno non
- * lo vedeva: il viaggio restava leggibile da chi aveva il link, per sempre.
- * Ora il viaggio si segna «da finire» PRIMA di chiudere l'id: se il segno non
- * riesce l'id è ancora aperto e il telefono riprova; se riesce, qualunque
- * interruzione dopo la finisce il giro del giorno dopo. L'indice si cancella
- * per primo e da solo: senza indice il link non dà più niente, e chi segue
- * vede subito «non è più condiviso».
+ * Uno per id (`tripOf(env, id)`). Riceve una richiesta alla volta: fra una
+ * lettura e una scrittura dell'archivio non si infila nessuno, e le scritture
+ * fatte senza attese nel mezzo entrano tutte insieme o per niente.
+ * ⚠️ Dopo ogni attesa (KV, contatore, invio di una notifica) lo stato si
+ * riguarda: nel frattempo può essere passata un'altra richiesta.
+ *
+ * ⚠️ Un id inventato non deve lasciare niente: le tabelle nascono solo quando
+ * il viaggio nasce davvero (`create`), non all'apertura dell'archivio.
+ *
+ * L'id arriva come primo argomento di ogni chiamata: l'archivio da solo non
+ * conosce il proprio nome. Lo ricorda in `stato` per la sveglia.
  */
-async function removeShare(env, id, budget) {
-  await counter(env).shareEnded(id, false)
-  if ((await env.KV.get(`a/${id}`)) !== REVOKED) await env.KV.put(`a/${id}`, REVOKED)
-  if (budget < 1) return -1
-  await env.KV.delete(`${id}/m`)
-  let done = 1
+export class Viaggio extends DurableObject {
+  constructor(ctx, env) {
+    super(ctx, env)
+    this.sql = ctx.storage.sql
+  }
+
+  /** Lo stato in memoria; `null` = qui questo viaggio non esiste. */
+  state() {
+    if (this.s === undefined) {
+      const born = this.sql.exec("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'stato'").toArray().length > 0
+      this.s = born ? Object.fromEntries(this.sql.exec('SELECT k, v FROM stato').toArray().map((r) => [r.k, r.v])) : null
+    }
+    return this.s
+  }
+
+  set(k, v) {
+    this.sql.exec('INSERT INTO stato VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v', k, v)
+    this.s[k] = v
+  }
+
+  create(id, origine, permesso) {
+    this.sql.exec('CREATE TABLE IF NOT EXISTS stato (k TEXT PRIMARY KEY, v)')
+    this.sql.exec('CREATE TABLE IF NOT EXISTS pezzi (nome TEXT, parte INTEGER, dati BLOB, PRIMARY KEY (nome, parte))')
+    // Foto di un viaggio arrivato da KV non ancora portate qui.
+    this.sql.exec('CREATE TABLE IF NOT EXISTS in_kv (nome TEXT PRIMARY KEY)')
+    this.sql.exec('CREATE TABLE IF NOT EXISTS iscritti (h TEXT PRIMARY KEY, endpoint TEXT, p256dh TEXT, auth TEXT, modo TEXT, ora INTEGER, fuso TEXT, ultima INTEGER, giorno TEXT, coda TEXT)')
+    this.s = {}
+    this.set('id', id)
+    this.set('origine', origine)
+    this.set('permesso', permesso)
+  }
+
+  /** 'aperto', 'chiuso' (per sempre) o 'ignoto' (id mai visto). */
+  async status(id) {
+    const s = this.state()
+    if (s) return s.chiuso ? 'chiuso' : 'aperto'
+    // Qui non c'è: forse è un viaggio del server di prima. Si guarda una volta sola.
+    this.old ??= this.fromKV(id).catch((e) => {
+      this.old = undefined
+      throw e
+    })
+    return this.old
+  }
+
+  /** Vedi PASSAGGIO DA KV in cima. */
+  async fromKV(id) {
+    const permesso = await this.env.KV.get(`a/${id}`)
+    if (!permesso) return 'ignoto'
+    // Revocato col server di prima: resta chiuso, e il permesso non c'è più.
+    if (permesso === REVOKED) return 'chiuso'
+    const { value: indice, metadata } = await this.env.KV.getWithMetadata(`${id}/m`, 'arrayBuffer')
+    const subs = (await this.env.KV.get(`${id}/subs`, 'json')) ?? {}
+    const foto = []
+    let cursor
+    do {
+      const page = await this.env.KV.list({ prefix: `${id}/p/`, cursor })
+      for (const k of page.keys) foto.push(k.name.slice(id.length + 1))
+      cursor = page.list_complete ? undefined : page.cursor
+    } while (cursor)
+    // Da qui niente attese: entra tutto insieme.
+    if (this.state()) return this.s.chiuso ? 'chiuso' : 'aperto'
+    this.create(id, 'kv', permesso)
+    if (indice) {
+      this.store('m', indice)
+      this.set('versione', metadata?.v ?? '0')
+    }
+    for (const nome of foto) this.sql.exec('INSERT INTO in_kv VALUES (?) ON CONFLICT(nome) DO NOTHING', nome)
+    for (const [h, x] of Object.entries(subs)) {
+      if (typeof x?.endpoint !== 'string' || typeof x.keys?.p256dh !== 'string' || typeof x.keys?.auth !== 'string') continue
+      this.sql.exec(
+        'INSERT INTO iscritti VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(h) DO NOTHING',
+        h,
+        x.endpoint,
+        x.keys.p256dh,
+        x.keys.auth,
+        x.mode === 'daily' ? 'daily' : 'each',
+        Number(x.hour) || 0,
+        typeof x.tz === 'string' ? x.tz : 'Europe/Rome',
+        x.last ?? null,
+        x.day ?? null,
+        JSON.stringify(Array.isArray(x.queue) ? x.queue : []),
+      )
+    }
+    await this.wake()
+    return 'aperto'
+  }
+
+  // --- Pezzi -------------------------------------------------------------------
+
+  store(nome, dati) {
+    const bytes = new Uint8Array(dati)
+    this.sql.exec('DELETE FROM pezzi WHERE nome = ?', nome)
+    for (let i = 0, parte = 0; i < bytes.length || parte === 0; i += SLICE, parte++) this.sql.exec('INSERT INTO pezzi VALUES (?, ?, ?)', nome, parte, bytes.slice(i, i + SLICE).buffer)
+  }
+
+  load(nome) {
+    const parti = this.sql.exec('SELECT dati FROM pezzi WHERE nome = ? ORDER BY parte', nome).toArray()
+    if (!parti.length) return null
+    return parti.length === 1 ? parti[0].dati : concat(...parti.map((p) => new Uint8Array(p.dati))).buffer
+  }
+
+  /** Fette e peso di un pezzo che c'è già. */
+  weight(nome) {
+    return this.sql.exec('SELECT COUNT(*) AS n, COALESCE(SUM(LENGTH(dati)), 0) AS b FROM pezzi WHERE nome = ?', nome).one()
+  }
+
+  inKV(nome) {
+    return this.s.origine === 'kv' && this.sql.exec('SELECT 1 FROM in_kv WHERE nome = ?', nome).toArray().length > 0
+  }
+
+  /**
+   * Quante miniature e quanto pesano. ⚠️ Si conta una volta sola, alla prima
+   * foto che arriva, e poi si tiene in memoria: contare a ogni foto leggerebbe
+   * tutte le righe ogni volta, e le righe lette al giorno hanno un limite.
+   */
+  tally() {
+    if (!this.c) {
+      const qui = this.sql.exec("SELECT COUNT(DISTINCT nome) AS n, COALESCE(SUM(LENGTH(dati)), 0) AS b FROM pezzi WHERE nome != 'm'").one()
+      this.c = { n: qui.n + this.sql.exec('SELECT COUNT(*) AS n FROM in_kv').one().n, b: qui.b }
+    }
+    return this.c
+  }
+
+  async read(id, nome) {
+    if ((await this.status(id)) !== 'aperto') return null
+    return this.load(nome) ?? (this.inKV(nome) ? this.env.KV.get(`${id}/${nome}`, 'arrayBuffer') : null)
+  }
+
+  async version(id) {
+    if ((await this.status(id)) !== 'aperto') return null
+    return this.s.versione ?? null
+  }
+
+  /** Il permesso si confronta con la sua impronta: il server non conserva il permesso. */
+  async allowed(id, token) {
+    const h = await digestOf(token)
+    return !!h && (await this.status(id)) === 'aperto' && this.s.permesso === h
+  }
+
+  async write(id, nome, dati, token, versione, crea) {
+    const h = await digestOf(token)
+    if (!h) return [403]
+    if ((await this.status(id)) === 'ignoto') {
+      if (!crea) return [TO_CREATE]
+      if (!(await counter(this.env).born(id))) return [429]
+      // Le prime foto partono 4 alla volta: può essere nato nel frattempo (D5).
+      if (!this.state()) this.create(id, 'nuovo', h)
+    }
+    if (!this.s || this.s.chiuso || this.s.permesso !== h) return [403]
+    if (nome === 'm') {
+      this.store('m', dati)
+      this.set('versione', versione)
+      return [200]
+    }
+    const c = this.tally()
+    const prima = this.weight(nome)
+    const vecchia = this.inKV(nome)
+    const nuova = !prima.n && !vecchia
+    if ((nuova && c.n >= MAX_PHOTOS) || c.b - prima.b + dati.byteLength > MAX_BYTES) return [413]
+    this.store(nome, dati)
+    if (vecchia) this.sql.exec('DELETE FROM in_kv WHERE nome = ?', nome)
+    if (nuova) c.n++
+    c.b += dati.byteLength - prima.b
+    return [200]
+  }
+
+  async remove(id, nome, token) {
+    if (!(await this.allowed(id, token))) return [403]
+    const prima = this.weight(nome)
+    const vecchia = this.inKV(nome)
+    this.sql.exec('DELETE FROM pezzi WHERE nome = ?', nome)
+    this.sql.exec('DELETE FROM in_kv WHERE nome = ?', nome)
+    if (nome === 'm') this.set('versione', null)
+    else if (this.c && (prima.n || vecchia)) {
+      this.c.n--
+      this.c.b -= prima.b
+    }
+    return [200]
+  }
+
+  /**
+   * «Smetti di condividere». Il viaggio si chiude e si svuota in un colpo solo
+   * (D4), poi lo si dice al contatore. ⚠️ Si può ripetere: l'impronta del
+   * permesso resta, quindi se il contatore non ha risposto il telefono riprova
+   * e la chiusura si completa (prima un id chiuso rispondeva 403 e una
+   * rimozione a metà restava a metà, N4).
+   */
+  async close(id, token) {
+    const h = await digestOf(token)
+    if (!h || (await this.status(id)) === 'ignoto' || !this.s || this.s.permesso !== h) return [403]
+    const resti = await this.closeHere()
+    await counter(this.env).shareEnded(id, !resti)
+    return [200]
+  }
+
+  /** Restituisce true se in KV restano copie da cancellare (le toglie il giro notturno). */
+  async closeHere() {
+    if (!this.s.chiuso) {
+      this.sql.exec('DELETE FROM pezzi')
+      this.sql.exec('DELETE FROM in_kv')
+      this.sql.exec('DELETE FROM iscritti')
+      this.set('versione', null)
+      this.set('chiuso', Date.now())
+      this.c = undefined
+      await this.ctx.storage.deleteAlarm()
+    }
+    return this.s.origine === 'kv'
+  }
+
+  /** Link scaduto (giro notturno): si chiude senza permesso. Solo il Worker può chiamarlo. */
+  async expire(id) {
+    const che = await this.status(id)
+    if (che === 'ignoto') return false
+    // Revocato col server di prima: qui non c'è niente, in KV forse sì.
+    if (!this.s) return true
+    return this.closeHere()
+  }
+
+  /** Per la pagina di stato e per il censimento (fa passare qui un viaggio di KV). */
+  async summary(id) {
+    const status = await this.status(id)
+    if (status !== 'aperto') return { status }
+    const old = this.sql.exec('SELECT COUNT(*) AS n FROM in_kv').one().n
+    return {
+      status,
+      photos: this.sql.exec("SELECT COUNT(*) AS n FROM pezzi WHERE parte = 0 AND nome != 'm'").one().n + old,
+      old,
+      subs: this.sql.exec('SELECT COUNT(*) AS n FROM iscritti').one().n,
+    }
+  }
+
+  // --- Notifiche ---------------------------------------------------------------
+
+  async subscribe(id, x) {
+    // Solo viaggi condivisi adesso: niente iscrizioni a id inventati o revocati.
+    if ((await this.status(id)) !== 'aperto') return [404, 'viaggio non condiviso']
+    const c = this.sql.exec('SELECT COUNT(*) AS n, COALESCE(SUM(h = ?), 0) AS mia FROM iscritti', x.h).one()
+    if (!c.mia && c.n >= SUBS_MAX) return [429, 'troppe iscrizioni']
+    // Chi cambia modalità o ora tiene la sua coda e l'ultima notifica.
+    this.sql.exec(
+      "INSERT INTO iscritti VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, '[]') ON CONFLICT(h) DO UPDATE SET endpoint = excluded.endpoint, p256dh = excluded.p256dh, auth = excluded.auth, modo = excluded.modo, ora = excluded.ora, fuso = excluded.fuso",
+      x.h,
+      x.endpoint,
+      x.p256dh,
+      x.auth,
+      x.mode,
+      x.hour,
+      x.tz,
+    )
+    return [200]
+  }
+
+  async unsubscribe(id, h) {
+    if ((await this.status(id)) === 'aperto') this.sql.exec('DELETE FROM iscritti WHERE h = ?', h)
+    return [200]
+  }
+
+  /** Novità da chi viaggia: in coda per ogni iscritto; «a ogni novità» parte subito se è passato GAP_MS. */
+  async notify(id, token, c) {
+    if (!(await this.allowed(id, token))) return [403]
+    const righe = this.sql.exec('SELECT h, coda FROM iscritti').toArray()
+    if (!righe.length) return [200, 'nessuno']
+    for (const r of righe) this.sql.exec('UPDATE iscritti SET coda = ? WHERE h = ?', JSON.stringify([...JSON.parse(r.coda), c].slice(-QUEUE_MAX)), r.h)
+    // Prima la sveglia: se l'invio qui sotto si interrompe, ci pensa lei.
+    await this.wake()
+    await this.flush(id, true)
+    return [200]
+  }
+
+  /** Un invio alla volta: avviso e sveglia insieme manderebbero la stessa notifica due volte. */
+  flush(id, daAvviso) {
+    const giro = (this.turn ?? Promise.resolve()).then(() => this.flushNow(id, daAvviso))
+    this.turn = giro.catch(() => {})
+    return giro
+  }
+
+  /** Invia ciò che è dovuto: ogni iscritto si aggiorna per conto suo, sulla sua riga. */
+  async flushNow(id, daAvviso) {
+    const now = Date.now()
+    for (const s of this.sql.exec("SELECT * FROM iscritti WHERE coda != '[]'").toArray()) {
+      const coda = JSON.parse(s.coda)
+      let giorno = s.giorno
+      let riepilogo = false
+      if (s.modo === 'each') {
+        if (s.ultima && now - s.ultima < GAP_MS) continue
+      } else {
+        // Riepilogo: nel primo giro della sua ora, una volta al giorno, nel fuso di chi segue.
+        if (daAvviso) continue
+        const { hour, day } = localTime(now, s.fuso)
+        if (hour !== s.ora || s.giorno === day) continue
+        giorno = day
+        riepilogo = true
+      }
+      let status = 0
+      try {
+        status = await sendPush(this.env, { endpoint: s.endpoint, keys: { p256dh: s.p256dh, auth: s.auth } }, JSON.stringify({ s: id, d: riepilogo ? 1 : 0, m: coda }))
+      } catch {
+        // Iscrizione guasta (chiavi illeggibili): si toglie.
+        status = 410
+      }
+      if (status === 404 || status === 410) {
+        // Iscrizione scaduta o notifiche disattivate sul telefono.
+        this.sql.exec('DELETE FROM iscritti WHERE h = ?', s.h)
+        continue
+      }
+      // Errore momentaneo (rete, troppe richieste, servizio push giù): la coda resta,
+      // si riprova alla prossima sveglia. Il riepilogo del giorno si ritenta nella stessa ora.
+      if (status === 0 || status === 429 || status >= 500) continue
+      // Si tolgono solo i messaggi partiti: durante l'invio può esserne arrivato un altro.
+      const adesso = this.sql.exec('SELECT coda FROM iscritti WHERE h = ?', s.h).toArray()[0]
+      if (!adesso) continue
+      const partiti = new Set(coda)
+      this.sql.exec('UPDATE iscritti SET coda = ?, ultima = ?, giorno = ? WHERE h = ?', JSON.stringify(JSON.parse(adesso.coda).filter((x) => !partiti.has(x))), now, giorno, s.h)
+    }
+  }
+
+  /**
+   * La sveglia del viaggio: suona finché c'è qualcosa da fare. Con messaggi in
+   * coda, a ogni quarto d'ora preciso (come faceva il cron: il riepilogo delle
+   * 20 parte alle 20:00); con foto ancora in KV, ogni MOVE_MS.
+   */
+  async wake() {
+    const foto = this.sql.exec('SELECT 1 FROM in_kv LIMIT 1').toArray().length > 0
+    const code = this.sql.exec("SELECT 1 FROM iscritti WHERE coda != '[]' LIMIT 1").toArray().length > 0
+    if (foto) await this.ctx.storage.setAlarm(Date.now() + MOVE_MS)
+    else if (code) await this.ctx.storage.setAlarm((Math.floor(Date.now() / GAP_MS) + 1) * GAP_MS)
+  }
+
+  async alarm() {
+    const s = this.state()
+    if (!s || s.chiuso) return
+    // Un guasto momentaneo non deve fermare la sveglia: si riprova alla prossima.
+    await this.flush(s.id, false).catch(() => {})
+    await this.moveSome(s.id).catch(() => {})
+    await this.wake()
+  }
+
+  /** Porta qui da KV un gruppo di foto di un viaggio del server di prima. */
+  async moveSome(id) {
+    for (const { nome } of this.sql.exec('SELECT nome FROM in_kv LIMIT ?', MOVE_PHOTOS).toArray()) {
+      const dati = await this.env.KV.get(`${id}/${nome}`, 'arrayBuffer')
+      // Durante la lettura la foto può essere stata sostituita o tolta, o il viaggio chiuso.
+      if (this.s.chiuso || !this.inKV(nome)) continue
+      if (dati) this.store(nome, dati)
+      this.sql.exec('DELETE FROM in_kv WHERE nome = ?', nome)
+      if (this.c) {
+        if (dati) this.c.b += dati.byteLength
+        else this.c.n--
+      }
+    }
+  }
+}
+
+/** Impronta del permesso di scrittura, come stava in KV (SHA-256 in esadecimale). */
+async function digestOf(token) {
+  if (typeof token !== 'string' || token.length < 32) return null
+  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(token)))
+  return [...digest].map((b) => b.toString(16).padStart(2, '0')).join('')
+}
+
+/**
+ * ⚠️ SCADENZA DEI LINK ABBANDONATI (scelta dell'utente, 3/11/2026)
+ *
+ * Un viaggio condiviso il cui telefono sparisce (perso, rotto, app cancellata
+ * senza eliminare il viaggio) restava sul server per sempre: il permesso di
+ * scrittura c'era solo su quel telefono, e un import non riprende mai la
+ * condivisione. Chiuderla da un altro telefono non va: si chiuderebbe il link
+ * di chi è ancora in viaggio. Quindi il telefono che condivide si fa vivo a
+ * ogni apertura dell'app (`POST <id>/vivo`), e un link senza segni di vita per
+ * EXPIRE_DAYS giorni si chiude da solo. Chi segue vede «non è più condiviso» e
+ * tiene ciò che ha; chi viaggia può ricondividere da capo.
+ *
+ * ⚠️ I giorni che contano sono quelli in cui il server ha funzionato
+ * (revisione del 15/11/2026, K1): con le quote del giorno finite, per un
+ * attacco o per un guasto, i «ci sono ancora» non si registrano, e dopo un
+ * fermo lungo si sarebbero chiusi tutti i link di telefoni ben vivi. Il
+ * contatore segna un giorno come buono all'ultimo giro della giornata
+ * (`goodDay`): se a quell'ora non riesce a scrivere, il giorno non conta.
+ *
+ * Le copie rimaste in KV dei viaggi chiusi si cancellano un po' al giorno
+ * (`da_pulire` nel contatore, EXPIRE_BUDGET): da fuori non si leggono già più,
+ * perché tutte le letture passano dall'archivio del viaggio, che è chiuso.
+ */
+const EXPIRE_DAYS = 30
+const EXPIRE_BUDGET = 300
+
+async function expireShares(env) {
+  for (const id of await counter(env).stale(EXPIRE_DAYS)) {
+    const resti = await tripOf(env, id).expire(id)
+    await counter(env).shareEnded(id, !resti)
+  }
+  let budget = EXPIRE_BUDGET
+  for (const id of await counter(env).toClean()) {
+    const done = await emptyKV(env, id, budget)
+    if (done < 0) break
+    budget -= done
+  }
+}
+
+/**
+ * Cancella da KV le copie di un viaggio chiuso, al massimo `budget` chiavi.
+ * Restituisce le cancellazioni fatte, o -1 se ne restano per domani.
+ */
+async function emptyKV(env, id, budget) {
+  let done = 0
   let cursor
   do {
     const page = await env.KV.list({ prefix: `${id}/`, cursor })
@@ -232,63 +691,30 @@ async function removeShare(env, id, budget) {
     done += page.keys.length
     cursor = page.list_complete ? undefined : page.cursor
   } while (cursor)
-  await counter(env).shareEnded(id, true).catch(() => {})
+  await counter(env).shareEnded(id, true)
   return done
 }
 
 /**
- * ⚠️ SCADENZA DEI LINK ABBANDONATI (scelta dell'utente, 3/11/2026)
- *
- * Un viaggio condiviso il cui telefono sparisce (perso, rotto, app cancellata
- * senza eliminare il viaggio) restava sul server per sempre: il permesso di
- * scrittura c'era solo su quel telefono, e un import non riprende mai la
- * condivisione. Chiuderla da un altro telefono non va: si chiuderebbe il link
- * di chi è ancora in viaggio. Quindi il telefono che condivide si fa vivo a
- * ogni apertura dell'app (`POST <id>/vivo`, nel contatore: niente scritture di
- * KV), e un link senza segni di vita per EXPIRE_DAYS giorni si chiude da solo.
- * Chi segue vede «non è più condiviso» e tiene ciò che ha; chi viaggia può
- * ricondividere da capo. Le condivisioni di prima del contatore (0.28.0) senza
- * date entrano nel contatore al primo giro: da lì parte il conto.
- * Le cancellazioni di KV sono 1000 al giorno anche per l'uso normale: al
- * massimo EXPIRE_BUDGET al giorno, il resto il giorno dopo.
+ * CENSIMENTO, una volta sola dopo il passaggio al server nuovo: i viaggi di KV
+ * entrano nel contatore (aperti e revocati) e quelli aperti passano subito nel
+ * loro archivio, così le notifiche in coda ripartono senza aspettare che
+ * qualcuno li tocchi. È l'ultima volta che si legge una chiave per ogni id
+ * (K2). Se si interrompe, riparte al giro dopo: rifarlo non cambia niente.
  */
-const EXPIRE_DAYS = 30
-const EXPIRE_BUDGET = 300
-
-async function expireShares(env) {
+async function firstCensus(env) {
+  if (await counter(env).note('censimento')) return
   const open = []
+  const closed = []
   let cursor
   do {
     const page = await env.KV.list({ prefix: 'a/', cursor })
-    for (const k of page.keys) if ((await env.KV.get(k.name)) !== REVOKED) open.push(k.name.slice(2))
+    for (const k of page.keys) ((await env.KV.get(k.name)) === REVOKED ? closed : open).push(k.name.slice(2))
     cursor = page.list_complete ? undefined : page.cursor
   } while (cursor)
-  // Prima i viaggi rimasti a metà dal giro di ieri, poi quelli scaduti oggi.
-  const stale = await counter(env).stale(open, Date.now() - EXPIRE_DAYS * 86_400_000)
-  let budget = EXPIRE_BUDGET
-  for (const id of stale) {
-    const done = await removeShare(env, id, budget)
-    if (done < 0) break
-    budget -= done
-  }
-}
-
-/** Riepiloghi giornalieri all'ora scelta e novità rimaste in attesa. */
-async function sendSummaries(env) {
-  const ids = (await env.KV.get('subs-index', 'json')) ?? []
-  const left = []
-  for (const id of ids) {
-    // Un viaggio con iscrizioni guaste non deve fermare gli altri.
-    try {
-      const subs = await env.KV.get(`${id}/subs`, 'json')
-      if (!subs || Object.keys(subs).length === 0) continue
-      left.push(id)
-      if (await flush(env, id, subs, false)) await env.KV.put(`${id}/subs`, JSON.stringify(subs))
-    } catch {
-      left.push(id)
-    }
-  }
-  if (left.length !== ids.length) await env.KV.put('subs-index', JSON.stringify(left))
+  await counter(env).census(open, closed)
+  for (const id of open) await tripOf(env, id).summary(id)
+  await counter(env).setNote('censimento', Date.now())
 }
 
 /**
@@ -315,9 +741,9 @@ async function subHash(endpoint) {
   return b64u(new Uint8Array(await crypto.subtle.digest('SHA-256', enc(endpoint))))
 }
 
-async function subscribe(env, id, body) {
+/** Un'iscrizione alle notifiche controllata campo per campo (S4): niente indirizzi qualsiasi né campi enormi. */
+async function validSub(body) {
   const { h, endpoint, keys, mode, hour, tz } = body ?? {}
-  // Campi controllati uno per uno (S4): niente indirizzi qualsiasi né campi enormi.
   let host = ''
   try {
     if (typeof endpoint === 'string' && endpoint.length <= 1024 && endpoint.startsWith('https://')) host = new URL(endpoint).hostname
@@ -329,78 +755,7 @@ async function subscribe(env, id, body) {
   if (typeof h !== 'string' || h !== (await subHash(endpoint))) throw new Refused(400, 'iscrizione non valida')
   if (mode !== 'each' && mode !== 'daily') throw new Refused(400, 'modalità non valida')
   if (typeof tz !== 'string' || tz.length > 64) throw new Refused(400, 'fuso non valido')
-  // Solo viaggi condivisi adesso: niente iscrizioni a id inventati o revocati.
-  const auth = await env.KV.get(`a/${id}`)
-  if (!auth || auth === REVOKED) throw new Refused(404, 'viaggio non condiviso')
-  const subs = (await env.KV.get(`${id}/subs`, 'json')) ?? {}
-  if (!subs[h] && Object.keys(subs).length >= SUBS_MAX) throw new Refused(429, 'troppe iscrizioni')
-  const old = subs[h]
-  subs[h] = { endpoint, keys: { p256dh: keys.p256dh, auth: keys.auth }, mode, hour: Math.min(23, Math.max(0, Number(hour) || 20)), tz: tz || 'Europe/Rome', last: old?.last, day: old?.day, queue: old?.queue ?? [] }
-  await env.KV.put(`${id}/subs`, JSON.stringify(subs))
-  const index = (await env.KV.get('subs-index', 'json')) ?? []
-  if (!index.includes(id)) await env.KV.put('subs-index', JSON.stringify([...index, id]))
-  return 'ok'
-}
-
-async function unsubscribe(env, id, h) {
-  const subs = await env.KV.get(`${id}/subs`, 'json')
-  if (subs?.[h]) {
-    delete subs[h]
-    await env.KV.put(`${id}/subs`, JSON.stringify(subs))
-  }
-  return 'ok'
-}
-
-/** Novità da chi viaggia: in coda per ogni iscritto; «a ogni novità» parte subito se è passato GAP_MS. */
-async function notify(env, id, c) {
-  const subs = await env.KV.get(`${id}/subs`, 'json')
-  if (!subs || Object.keys(subs).length === 0) return 'nessuno'
-  for (const s of Object.values(subs)) s.queue = [...(s.queue ?? []), c].slice(-QUEUE_MAX)
-  await flush(env, id, subs, true)
-  await env.KV.put(`${id}/subs`, JSON.stringify(subs))
-  return 'ok'
-}
-
-/** Invia ciò che è dovuto. Restituisce true se qualcosa è cambiato (da salvare). */
-async function flush(env, id, subs, fromNotify) {
-  const now = Date.now()
-  let changed = false
-  for (const [h, s] of Object.entries(subs)) {
-    if (!s.queue?.length) continue
-    let daily = false
-    if (s.mode === 'each') {
-      if (s.last && now - s.last < GAP_MS) continue
-    } else {
-      // Riepilogo: nel primo giro della sua ora, una volta al giorno, nel fuso di chi segue.
-      if (fromNotify) continue
-      const { hour, day } = localTime(now, s.tz)
-      if (hour !== s.hour || s.day === day) continue
-      s.day = day
-      daily = true
-    }
-    let status = 0
-    try {
-      status = await sendPush(env, s, JSON.stringify({ s: id, d: daily ? 1 : 0, m: s.queue }))
-    } catch {
-      // Iscrizione guasta (chiavi illeggibili): si toglie.
-      status = 410
-    }
-    changed = true
-    if (status === 404 || status === 410) {
-      // Iscrizione scaduta o notifiche disattivate sul telefono.
-      delete subs[h]
-      continue
-    }
-    // Errore momentaneo (rete, troppe richieste, servizio push giù): la coda resta,
-    // si riprova al prossimo giro. Il riepilogo del giorno si ritenta nella stessa ora.
-    if (status === 0 || status === 429 || status >= 500) {
-      if (daily) s.day = undefined
-      continue
-    }
-    s.queue = []
-    s.last = now
-  }
-  return changed
+  return { h, endpoint, p256dh: keys.p256dh, auth: keys.auth, mode, hour: Math.min(23, Math.max(0, Number(hour) || 20)), tz: tz || 'Europe/Rome' }
 }
 
 function localTime(ms, tz) {
@@ -489,19 +844,6 @@ async function sendPush(env, sub, payload) {
   }
 }
 
-/** Il permesso di scrittura si confronta con la sua impronta: il server non conserva il permesso. */
-async function checkAuth(env, id, header, mayCreate) {
-  const token = header?.startsWith('Bearer ') ? header.slice(7) : ''
-  if (token.length < 32) return false
-  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(token)))
-  const hash = [...digest].map((b) => b.toString(16).padStart(2, '0')).join('')
-  const stored = await env.KV.get(`a/${id}`)
-  if (stored) return stored !== REVOKED && stored === hash
-  if (!mayCreate) return false
-  await env.KV.put(`a/${id}`, hash)
-  return true
-}
-
 // --- Conteggio e pagina di stato ---------------------------------------------
 
 /** Il contatore è uno solo per tutto il server. */
@@ -525,58 +867,104 @@ async function sameSecret(a, b) {
   return crypto.subtle.timingSafeEqual(x, y)
 }
 
+/** Viaggi elencati nella pagina di stato: ognuno è una domanda al suo archivio. */
+const STATUS_MAX = 100
+
 /**
- * Telefoni (dal contatore) e viaggi condivisi adesso (da KV: permesso attivo,
- * numero di foto, iscritti alle notifiche). Chi segue senza notifiche non si
- * vede: legge e basta, senza lasciare traccia. Solo letture di KV.
+ * Telefoni e viaggi condivisi adesso (dal contatore), con foto e iscritti alle
+ * notifiche chiesti all'archivio di ogni viaggio. Chi segue senza notifiche non
+ * si vede: legge e basta, senza lasciare traccia.
  */
 async function statusReport(env) {
-  const { telefoni, condivisioni } = await counter(env).report()
-  const dates = new Map(condivisioni.map((c) => [c.id, c]))
+  const { telefoni, condivisioni, aperte, chiuse } = await counter(env).report(STATUS_MAX)
   const shares = []
-  let revoked = 0
-  let cursor
-  do {
-    const page = await env.KV.list({ prefix: 'a/', cursor })
-    for (const k of page.keys) {
-      const id = k.name.slice(2)
-      if ((await env.KV.get(k.name)) === REVOKED) {
-        revoked++
-        continue
-      }
-      const photos = await env.KV.list({ prefix: `${id}/p/` })
-      const subs = (await env.KV.get(`${id}/subs`, 'json')) ?? {}
-      const d = dates.get(id)
-      // Solo l'inizio del codice: basta a distinguerli, e la pagina non dà il link.
-      shares.push({ id: id.slice(0, 6), photos: photos.list_complete ? photos.keys.length : `${photos.keys.length}+`, subs: Object.keys(subs).length, first: d?.primo, last: d?.ultimo })
-    }
-    cursor = page.list_complete ? undefined : page.cursor
-  } while (cursor)
-  return { now: Date.now(), telefoni, shares, revoked }
+  for (const c of condivisioni) {
+    const r = await tripOf(env, c.id).summary(c.id)
+    // Chiuso, ma il contatore non l'ha saputo: si rimette in pari.
+    if (r.status === 'chiuso') await counter(env).shareEnded(c.id, false)
+    if (r.status !== 'aperto') continue
+    // Solo l'inizio del codice: basta a distinguerli, e la pagina non dà il link.
+    shares.push({ id: c.id.slice(0, 6), photos: r.photos, old: r.old, subs: r.subs, first: c.primo, last: c.ultimo })
+  }
+  return { now: Date.now(), telefoni, shares, more: Math.max(0, aperte - condivisioni.length), revoked: chiuse }
 }
 
-/** Archivio SQLite del conteggio: una riga per telefono, una per viaggio condiviso. */
+const dayOf = (ms) => new Date(ms).toISOString().slice(0, 10)
+
+/**
+ * Archivio SQLite del conteggio: una riga per telefono, una per viaggio
+ * condiviso (aperto o chiuso). È anche l'elenco dei viaggi condivisi.
+ */
 export class Contatore extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env)
     this.sql = ctx.storage.sql
     this.sql.exec('CREATE TABLE IF NOT EXISTS telefoni (id TEXT PRIMARY KEY, primo INTEGER, ultimo INTEGER, versione TEXT, modo TEXT, sistema TEXT)')
     this.sql.exec('CREATE TABLE IF NOT EXISTS condivisioni (id TEXT PRIMARY KEY, primo INTEGER, ultimo INTEGER, fine INTEGER)')
-    // Viaggi chiusi ma non ancora cancellati del tutto (SCADENZA, 3/11/2026).
+    // Viaggi chiusi con copie in KV non ancora cancellate del tutto (SCADENZA).
     this.sql.exec('CREATE TABLE IF NOT EXISTS da_pulire (id TEXT PRIMARY KEY)')
+    // Giorni in cui il server ha funzionato (SCADENZA) e appunti del server.
+    this.sql.exec('CREATE TABLE IF NOT EXISTS giorni (giorno TEXT PRIMARY KEY)')
+    this.sql.exec('CREATE TABLE IF NOT EXISTS note (k TEXT PRIMARY KEY, v)')
+    // Prima la scadenza contava i giorni di calendario: i 30 giorni prima del
+    // passaggio valgono come buoni, così nessun link scade più tardi di prima.
+    if (!this.note('giorni')) {
+      for (let d = 1; d <= EXPIRE_DAYS; d++) this.sql.exec('INSERT INTO giorni VALUES (?) ON CONFLICT(giorno) DO NOTHING', dayOf(Date.now() - d * 86_400_000))
+      this.setNote('giorni', Date.now())
+    }
   }
 
-  ping(t) {
+  note(k) {
+    return this.sql.exec('SELECT v FROM note WHERE k = ?', k).toArray()[0]?.v ?? null
+  }
+
+  setNote(k, v) {
+    this.sql.exec('INSERT INTO note VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v', k, v)
+  }
+
+  /**
+   * Righe nate oggi in una tabella, e righe in tutto. Si conta una volta e poi
+   * si tiene in memoria: sotto una raffica di codici inventati non si rilegge
+   * la tabella a ogni richiesta.
+   */
+  fresh(table) {
+    const day = dayOf(Date.now())
+    this.seen ??= {}
+    if (this.seen[table]?.day !== day) {
+      const r = this.sql.exec(`SELECT COUNT(*) AS all_, COALESCE(SUM(primo >= ?), 0) AS today FROM ${table}`, Date.parse(day)).one()
+      this.seen[table] = { day, today: r.today, all: r.all_ }
+    }
+    return this.seen[table]
+  }
+
+  /**
+   * ⚠️ Chiunque può mandare codici inventati (K1): un codice nuovo si scrive
+   * solo sotto i tetti, oltre si risponde lo stesso «ok». I codici già visti si
+   * aggiornano sempre.
+   */
+  ping(i, v, m, o) {
     const now = Date.now()
-    this.sql.exec(
-      'INSERT INTO telefoni VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET ultimo = excluded.ultimo, versione = excluded.versione, modo = excluded.modo, sistema = excluded.sistema',
-      t.i,
-      now,
-      now,
-      t.v,
-      t.m,
-      t.o,
-    )
+    if (this.sql.exec('SELECT 1 FROM telefoni WHERE id = ?', i).toArray().length) {
+      this.sql.exec('UPDATE telefoni SET ultimo = ?, versione = ?, modo = ?, sistema = ? WHERE id = ?', now, v, m, o, i)
+      return
+    }
+    const c = this.fresh('telefoni')
+    if (c.today >= PING_NEW_DAY || c.all >= PING_TOTAL) return
+    this.sql.exec('INSERT INTO telefoni VALUES (?, ?, ?, ?, ?, ?)', i, now, now, v, m, o)
+    c.today++
+    c.all++
+  }
+
+  /** Un viaggio condiviso nuovo entra nell'elenco. false = per oggi basta (NEW_SHARES_DAY). */
+  born(id) {
+    if (this.sql.exec('SELECT 1 FROM condivisioni WHERE id = ?', id).toArray().length) return true
+    const c = this.fresh('condivisioni')
+    if (c.today >= NEW_SHARES_DAY) return false
+    const now = Date.now()
+    this.sql.exec('INSERT INTO condivisioni VALUES (?, ?, ?, NULL)', id, now, now)
+    c.today++
+    c.all++
+    return true
   }
 
   shareSeen(id) {
@@ -584,36 +972,54 @@ export class Contatore extends DurableObject {
     this.sql.exec('INSERT INTO condivisioni VALUES (?, ?, ?, NULL) ON CONFLICT(id) DO UPDATE SET ultimo = excluded.ultimo', id, now, now)
   }
 
-  /** Per il controllo di salute: risponde se l'archivio del contatore funziona. */
+  /**
+   * Per il controllo di salute. Fa anche una scrittura (K1): se le righe
+   * scritte del giorno sono finite, il controllo deve accorgersene.
+   */
   alive() {
-    this.sql.exec('SELECT 1').toArray()
+    this.setNote('vivo', Date.now())
     return true
   }
 
-  /** `clean` = sul server non resta niente; altrimenti il giro di domani continua. */
+  /** Oggi il server ha funzionato (vedi SCADENZA). I giorni vecchi non servono più. */
+  goodDay() {
+    this.sql.exec('INSERT INTO giorni VALUES (?) ON CONFLICT(giorno) DO NOTHING', dayOf(Date.now()))
+    this.sql.exec('DELETE FROM giorni WHERE giorno < ?', dayOf(Date.now() - 3 * EXPIRE_DAYS * 86_400_000))
+  }
+
+  /** `clean` = in KV non resta niente; altrimenti il giro notturno continua a cancellare. */
   shareEnded(id, clean = true) {
     this.sql.exec('UPDATE condivisioni SET fine = ? WHERE id = ? AND fine IS NULL', Date.now(), id)
     if (clean) this.sql.exec('DELETE FROM da_pulire WHERE id = ?', id)
     else this.sql.exec('INSERT INTO da_pulire VALUES (?) ON CONFLICT(id) DO NOTHING', id)
   }
 
-  /**
-   * Da togliere oggi: prima i viaggi chiusi ma non ancora cancellati del tutto,
-   * poi quelli aperti (`open`, da KV) senza segni di vita da prima di `before`.
-   * Quelli aperti che il contatore non conosce entrano adesso.
-   */
-  stale(open, before) {
-    const now = Date.now()
-    for (const id of open) this.sql.exec('INSERT INTO condivisioni VALUES (?, ?, ?, NULL) ON CONFLICT(id) DO NOTHING', id, now, now)
-    const old = new Set(this.sql.exec('SELECT id FROM condivisioni WHERE fine IS NULL AND ultimo < ?', before).toArray().map((r) => r.id))
-    const half = this.sql.exec('SELECT id FROM da_pulire').toArray().map((r) => r.id)
-    return [...half, ...open.filter((id) => old.has(id))]
+  /** Viaggi aperti senza segni di vita da `days` giorni buoni (vedi SCADENZA). */
+  stale(days) {
+    return this.sql
+      .exec("SELECT id FROM condivisioni c WHERE fine IS NULL AND (SELECT COUNT(*) FROM giorni g WHERE g.giorno > strftime('%Y-%m-%d', c.ultimo / 1000, 'unixepoch')) >= ?", days)
+      .toArray()
+      .map((r) => r.id)
   }
 
-  report() {
+  toClean() {
+    return this.sql.exec('SELECT id FROM da_pulire').toArray().map((r) => r.id)
+  }
+
+  /** Dal censimento: i viaggi di KV che il contatore non conosceva. Le date di quelli noti non cambiano. */
+  census(open, closed) {
+    const now = Date.now()
+    for (const id of open) this.sql.exec('INSERT INTO condivisioni VALUES (?, ?, ?, NULL) ON CONFLICT(id) DO NOTHING', id, now, now)
+    for (const id of closed) this.sql.exec('INSERT INTO condivisioni VALUES (?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET fine = COALESCE(fine, excluded.fine)', id, now, now, now)
+  }
+
+  report(max) {
+    const count = (where) => this.sql.exec(`SELECT COUNT(*) AS n FROM condivisioni WHERE ${where}`).one().n
     return {
       telefoni: this.sql.exec('SELECT primo, ultimo, versione, modo, sistema FROM telefoni').toArray(),
-      condivisioni: this.sql.exec('SELECT id, primo, ultimo FROM condivisioni WHERE fine IS NULL').toArray(),
+      condivisioni: this.sql.exec('SELECT id, primo, ultimo FROM condivisioni WHERE fine IS NULL ORDER BY ultimo DESC LIMIT ?', max).toArray(),
+      aperte: count('fine IS NULL'),
+      chiuse: count('fine IS NOT NULL'),
     }
   }
 }
@@ -689,7 +1095,10 @@ async function load() {
     }
     h += '</table>'
   }
-  h += '<p class="small">In rosso quelle ferme da più di 14 giorni. «Notifiche» conta chi segue con le notifiche accese, chi segue senza notifiche non si vede. Un trattino vuol dire nessun aggiornamento da quando c’è il contatore.</p>'
+  const old = d.shares.reduce((n, s) => n + (s.old || 0), 0)
+  if (old) h += '<p class="small">Restano ' + old + ' foto da portare dal magazzino di prima. Passano da sole, a gruppi.</p>'
+  if (d.more) h += '<p class="small">Altri ' + d.more + ' viaggi condivisi non sono in tabella, che elenca i ' + d.shares.length + ' aggiornati per ultimi.</p>'
+  h += '<p class="small">In rosso quelle ferme da più di 14 giorni. «Notifiche» conta chi segue con le notifiche accese, chi segue senza notifiche non si vede. Un viaggio nuovo compare quando è arrivata la prima foto.</p>'
   h += '<h2>Condivisioni interrotte: ' + d.revoked + '</h2><p class="small">Non sono nella tabella qui sopra. Foto e viaggio sono già stati cancellati dal server, resta solo il codice bloccato perché nessuno possa riusarlo.</p>'
   out.innerHTML = h
 }

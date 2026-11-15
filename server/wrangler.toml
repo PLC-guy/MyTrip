@@ -4,28 +4,46 @@ name = "mytrip-sync"
 main = "worker.js"
 compatibility_date = "2026-10-01"
 
-# L'id dello spazio KV lo crea `npx wrangler kv namespace create mytrip-sync`.
+# Il magazzino di prima (Workers KV). Dal 15/11/2026 i viaggi condivisi stanno
+# negli archivi `Viaggio`: qui restano le copie dei viaggi condivisi col server
+# di prima, finché non si tolgono (worker.js, PASSAGGIO DA KV).
 [[kv_namespaces]]
 binding = "KV"
 id = "5de50cb092264124a1fbc06864d9ab74"
 
-# Contatore delle app in uso e date delle condivisioni (worker.js, `Contatore`):
+# Contatore delle app in uso ed elenco delle condivisioni (worker.js, `Contatore`):
 # un Durable Object con archivio SQLite, compreso nel piano gratuito.
 [[durable_objects.bindings]]
 name = "CONTA"
 class_name = "Contatore"
 
+# Un archivio per ogni viaggio condiviso (worker.js, `Viaggio`).
+[[durable_objects.bindings]]
+name = "VIAGGI"
+class_name = "Viaggio"
+
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["Contatore"]
 
-# Ogni 15 minuti: riepiloghi giornalieri delle notifiche e novità in attesa (worker.js, `scheduled`).
+[[migrations]]
+tag = "v2"
+new_sqlite_classes = ["Viaggio"]
+
+# Ogni 15 minuti: controllo di salute e, una volta al giorno, link scaduti
+# (worker.js, `scheduled`). Le notifiche le manda la sveglia di ogni viaggio.
 [triggers]
 crons = ["*/15 * * * *"]
 
 # Limite di richieste per indirizzo IP (worker.js, `tooMany`): filtro largo contro
-# chi riempie KV con scritture inventate. Contatori per sede di Cloudflare.
+# chi riempie il server con scritture inventate. Contatori per sede di Cloudflare.
 [[ratelimits]]
 name = "RL"
 namespace_id = "1001"
 simple = { limit = 600, period = 60 }
+
+# Limite stretto per `POST /ping`: un telefono manda un segnale al giorno.
+[[ratelimits]]
+name = "RLP"
+namespace_id = "1002"
+simple = { limit = 10, period = 60 }
