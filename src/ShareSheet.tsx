@@ -3,7 +3,7 @@ import { useLiveQuery } from 'dexie-react-hooks'
 import { db, type Trip } from './db'
 import { fmtStamp } from './format'
 import Sheet from './Sheet'
-import { cancelInvites, canInvite, exclude, followLink, handOver, invite, MAX_TEAM, setRole, startSharing, stopSharing, teamInfo, useSyncStatus, type TeamInfo } from './sync'
+import { cancelInvites, canInvite, createLink, dropLink, exclude, followLink, handOver, invite, MAX_TEAM, setRole, startSharing, stopSharing, teamInfo, useSyncStatus, type TeamInfo } from './sync'
 import { QrCode } from './Qr'
 
 /**
@@ -168,6 +168,9 @@ function Team({ trip }: { trip: Trip }) {
   const [round, setRound] = useState(0)
   const [pick, setPick] = useState<string>()
   const [ask, setAsk] = useState<'passa' | 'escludi'>()
+  const [follow, setFollow] = useState<string>()
+  const [qr, setQr] = useState(false)
+  const [stop, setStop] = useState<string>()
   useEffect(() => {
     let alive = true
     teamInfo(trip.id).then(
@@ -214,10 +217,80 @@ function Team({ trip }: { trip: Trip }) {
   const together = !!info && info.people.length > 1
   const picked = info?.people.find((p) => p.mid === pick && !p.me)
 
+  // Fase 5: chi è entrato con un invito crea i SUOI link per chi segue, e interrompe solo quelli.
+  const ownLinks = share?.role === 'member' && !!info
+  const followers = info?.followers ?? 0
+
+  async function sendFollow() {
+    if (!follow) return
+    try {
+      if (navigator.share) await navigator.share({ title: trip.name, text: `Segui il viaggio «${trip.name}» su MyTrip`, url: follow })
+      else {
+        await navigator.clipboard.writeText(follow)
+        setMsg('Link copiato negli appunti.')
+      }
+    } catch {
+      // Condivisione annullata: niente da dire.
+    }
+  }
+
   return (
     <>
+      {ownLinks && (
+        <>
+          <h3>Chi segue</h3>
+          <p className="small">Crea un link per chi segue il viaggio da casa. Vede il viaggio e le foto di tutti, ma non può modificare niente.</p>
+          {follow ? (
+            <div className="stack">
+              <button className="btn" onClick={() => void sendFollow()}>Invia il link</button>
+              <button className="btn ghost" onClick={() => void navigator.clipboard.writeText(follow).then(() => setMsg('Link copiato negli appunti.'), () => setMsg('Non riesco a copiare: usa «Invia il link».'))}>Copia il link</button>
+              <button className="btn ghost" onClick={() => setQr(!qr)}>{qr ? 'Nascondi il QR code' : 'Mostra il QR code'}</button>
+              {qr && (
+                <div className="qr-box">
+                  <QrCode text={follow} />
+                  <p className="small">Chi segue lo inquadra da MyTrip: «Segui un viaggio» › «Inquadra il QR code». Vale quanto il link: mostralo solo a chi vuoi.</p>
+                </div>
+              )}
+              <button className="btn ghost" onClick={() => { setFollow(undefined); setQr(false) }}>Fatto</button>
+              <p className="small" style={{ margin: 0 }}>Chi ha il link può seguire il viaggio, mandalo a chi vuoi. Se finisce a qualcuno di troppo, interrompilo e creane uno nuovo.</p>
+            </div>
+          ) : (
+            <>
+              {info.links.length > 0 && (
+                <div className="list" style={{ marginBottom: 10 }}>
+                  {info.links.map((l) => (
+                    <div key={l.a}>
+                      <span>
+                        Link creato {fmtStamp(l.at)}
+                        <br />
+                        <span className="small">{l.n === 0 ? 'Ancora nessuno lo segue' : l.n === 1 ? '1 persona lo segue' : `${l.n} persone lo seguono`}</span>
+                      </span>
+                      <button className="btn ghost small-btn" style={{ width: 'auto' }} onClick={() => setStop(stop === l.a ? undefined : l.a)}>
+                        {stop === l.a ? 'Annulla' : 'Interrompi'}
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+              {stop ? (
+                <div className="stack">
+                  <p className="small" style={{ margin: 0 }}>Chi usa questo link non riceve più novità, ma tiene ciò che ha già visto. Gli altri link non cambiano.</p>
+                  <button className="btn danger" disabled={working} onClick={() => void run(async () => { await dropLink(trip.id, stop); setStop(undefined) })}>Interrompi il link</button>
+                </div>
+              ) : (
+                <div className="stack">
+                  <button className="btn" disabled={working} onClick={() => void run(async () => setFollow(await createLink(trip.id)))}>
+                    {working ? 'Preparo il link…' : 'Crea un link per chi segue'}
+                  </button>
+                </div>
+              )}
+            </>
+          )}
+        </>
+      )}
       <h3>Viaggia insieme</h3>
       {may && <p className="small">Invita chi viaggia con te. Potrà aggiungere le sue foto al viaggio e vedere quelle di tutti.</p>}
+      {followers > 0 && <p className="small">📡 Seguito da {followers === 1 ? '1 persona' : `${followers} persone`}</p>}
       {info && together && (
         <div className="list" style={{ marginBottom: 10 }}>
           {info.people.map((p) => (

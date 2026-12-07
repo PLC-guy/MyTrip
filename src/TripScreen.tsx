@@ -115,6 +115,11 @@ export default function TripScreen({ id, initialStop, go }: { id: string; initia
   const followed = share?.role === 'follow'
   const readOnly = followed || (member && share.ruolo !== 'modifica')
   const together = member || !!share?.team
+  const notifyButton = (
+    <button className="btn ghost" onClick={() => swapTo({ kind: 'notify' })}>
+      <span aria-hidden="true">🔔</span> Notifiche · {share?.notify ? (share.notify.mode === 'each' ? 'a ogni novità' : `ogni giorno alle ${share.notify.hour}`) : 'spente'}
+    </button>
+  )
   const sync = useSyncStatus(id)
   useEffect(() => {
     if (followed) void pullShare(id)
@@ -848,9 +853,7 @@ export default function TripScreen({ id, initialStop, go }: { id: string; initia
                 )}
                 {!share?.ended && (
                   <>
-                    {followed && <button className="btn ghost" onClick={() => swapTo({ kind: 'notify' })}>
-                      <span aria-hidden="true">🔔</span> Notifiche · {share?.notify ? (share.notify.mode === 'each' ? 'a ogni novità' : `ogni giorno alle ${share.notify.hour}`) : 'spente'}
-                    </button>}
+                    {(followed || (member && !share?.closed)) && notifyButton}
                     <button className="btn ghost" disabled={checking || sync.busy} onClick={() => void refreshNow()}>{checking || sync.busy ? 'Controllo le novità…' : 'Aggiorna ora'}</button>
                     {checked && <p className="small" role="status" style={{ margin: 0, textAlign: 'center' }}>{checked}</p>}
                   </>
@@ -874,6 +877,8 @@ export default function TripScreen({ id, initialStop, go }: { id: string; initia
             ) : (
               <button className="btn ghost" onClick={() => swapTo({ kind: 'share' })}><span aria-hidden="true">📡</span> Condividi e viaggia insieme{share ? ' · attivo' : ''}</button>
             )}
+            {/* Fase 5: notifiche anche fra chi viaggia insieme. */}
+            {together && !share?.closed && !share?.ended && notifyButton}
             <button className="btn ghost" onClick={() => swapTo({ kind: 'rename', value: trip.name, type: trip.kind ?? 'piacere' })}>Nome e tipo di viaggio</button>
             <button className="btn ghost" onClick={() => swapTo({ kind: 'cover' })}>Scegli la copertina</button>
             <button className="btn ghost" onClick={() => swapTo({ kind: 'color' })}>

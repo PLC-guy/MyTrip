@@ -179,7 +179,9 @@ async function gunzip(data: ArrayBuffer): Promise<string> {
   return new Response(new Blob([data]).stream().pipeThrough(new DecompressionStream('gzip'))).text()
 }
 
-const name = (share: Share, part: string) => `${share.id}/${part}`
+/** ⚠️ Il nome cifrato insieme ai dati usa l'id del VIAGGIO, anche per chi legge da un link di un partecipante (fase 5). */
+const tripKey = (share: Share) => share.aad ?? share.id
+const name = (share: Share, part: string) => `${tripKey(share)}/${part}`
 
 async function putPiece(share: Share, part: string, data: BufferSource, version?: string): Promise<void> {
   await call('PUT', `/${part}`, share, await encrypt(share.key, data, name(share, part)), version)
@@ -225,7 +227,7 @@ const CARD_MAX = 1_000_000
 const SEND_CARDS = 200
 const SEND_BYTES = 1_500_000
 
-const cardName = (share: Share, k: string) => `${share.id}/c/${k}`
+const cardName = (share: Share, k: string) => `${tripKey(share)}/c/${k}`
 
 async function sealCard(share: Share, k: string, json: string): Promise<Uint8Array<ArrayBuffer>> {
   const zip = json.length > ZIP_FROM
@@ -399,7 +401,9 @@ async function pushOnce(tripId: string): Promise<void> {
 
     // Foto nuove per l'avviso a chi segue (non alla prima condivisione). Si
     // segnano PRIMA di caricarle: se il caricamento si interrompe, l'avviso resta.
-    const fresh = share.role === 'owner' && share.v ? photos.filter((p) => !(p.id in sent)).map((p) => p.id) : []
+    // Viaggio insieme (fase 5): avvisa chiunque aggiunga foto, e solo delle sue
+    // (quelle degli altri le ha segnate `catchUp` come già sul server).
+    const fresh = share.v ? photos.filter((p) => !(p.id in sent)).map((p) => p.id) : []
     if (fresh.length) note = { ids: [...new Set([...(note?.ids ?? []), ...fresh])], since: note?.since ?? Date.now() }
 
     // Miniature (e copertina caricata a mano) nuove o cambiate.
@@ -528,7 +532,7 @@ async function pushOnce(tripId: string): Promise<void> {
     // al massimo NOTE_WAIT_MS, poi parte comunque.
     conflicts.delete(tripId)
     const ids = new Set(photos.map((p) => p.id))
-    if (note && share.role === 'owner') {
+    if (note) {
       note = { ...note, ids: note.ids.filter((id) => ids.has(id)) }
       const stopIds = new Set(photos.filter((p) => note!.ids.includes(p.id)).map((p) => p.stopId))
       const ours = stops.filter((s) => stopIds.has(s.id))
@@ -536,7 +540,9 @@ async function pushOnce(tripId: string): Promise<void> {
       if (note.ids.length === 0) note = undefined
       else if (named || Date.now() - note.since > NOTE_WAIT_MS) {
         const places = [...new Set(ours.map((s) => s.name ?? s.place).filter((n): n is string => !!n))].slice(0, 4)
-        const msg = await encrypt(share.key, new TextEncoder().encode(JSON.stringify({ n: note.ids.length, p: places })), name(share, 'n'))
+        // Nel viaggio insieme la notifica dice anche chi ha aggiunto le foto.
+        const who = together ? getProfile().name : undefined
+        const msg = await encrypt(share.key, new TextEncoder().encode(JSON.stringify({ n: note.ids.length, p: places, ...(who ? { b: who } : {}) })), name(share, 'n'))
         await call('POST', '/n', share, new TextEncoder().encode(JSON.stringify({ c: toB64url(msg) }))).catch(() => {})
         note = undefined
       } else setTimeout(() => void pushShare(tripId), NOTE_WAIT_MS)
@@ -707,10 +713,16 @@ export function followLink(share: Share): string {
 
 // --- Chi segue ---------------------------------------------------------------
 
-/** Trova id e chiave in un link o in un codice incollato, e il segreto se è un invito. */
-export function parseFollowCode(text: string): { id: string; key: string; invite?: string } | undefined {
-  const m = /([A-Za-z0-9_-]{22})\.([A-Za-z0-9_-]{43})(?:\.([A-Za-z0-9_-]{43}))?/.exec(text)
-  return m ? { id: m[1], key: m[2], ...(m[3] ? { invite: m[3] } : {}) } : undefined
+/**
+ * Trova id e chiave in un link o in un codice incollato, e il segreto se è un
+ * invito. Un terzo pezzo di 22 caratteri è l'id del viaggio: il link è di un
+ * partecipante (fase 5), e `id` è quello del link.
+ */
+export function parseFollowCode(text: string): { id: string; key: string; invite?: string; aad?: string } | undefined {
+  const m = /([A-Za-z0-9_-]{22})\.([A-Za-z0-9_-]{43})(?:\.([A-Za-z0-9_-]{43}|[A-Za-z0-9_-]{22})(?![A-Za-z0-9_-]))?/.exec(text)
+  if (!m) return undefined
+  if (m[3]?.length === 22) return { id: m[1], key: m[2], aad: m[3] }
+  return { id: m[1], key: m[2], ...(m[3] ? { invite: m[3] } : {}) }
 }
 
 // --- Viaggi insieme ----------------------------------------------------------
@@ -807,11 +819,54 @@ export async function handOver(tripId: string, mid: string): Promise<void> {
   await becomeWho(share, got.mid, 'modifica')
 }
 
+/**
+ * ⚠️ LINK PER CHI SEGUE DI UN PARTECIPANTE (fase 5, scelta dell'utente del
+ * 2/11/2026). Ognuno crea i suoi link per la sua famiglia e interrompe solo i
+ * suoi. Il link ha un id suo, scelto qui, che sul server rimanda al viaggio:
+ * interromperlo non cambia niente agli altri. Nel link c'è anche l'id del
+ * viaggio, che serve per decifrare (vedi `tripKey`). ⚠️ Chi lo legge dal link
+ * potrebbe quindi leggere il viaggio col suo id, che resta aperto come il link
+ * del creatore: interrompere un link ferma l'app, non chi sa smontare il link.
+ */
+export async function createLink(tripId: string): Promise<string> {
+  const share = await db.shares.get(tripId)
+  if (!share?.v || (share.role !== 'owner' && share.role !== 'member') || isClosed(share) || share.ended) throw new Error('Il viaggio non è ancora condiviso.')
+  for (let tries = 0; ; tries++) {
+    const a = randomB64url(16)
+    try {
+      await call('POST', '/link', share, asJson({ a }))
+      return linkFor(share, a)
+    } catch (e) {
+      if (isStatus(e, 409) && (e as ServerError).body === 'troppi') throw new Error('Hai già 5 link aperti. Interrompine uno per crearne un altro.')
+      if (!isStatus(e, 409) || tries >= 2) throw e
+    }
+  }
+}
+
+export function linkFor(share: Share, a: string): string {
+  return `${location.origin}${import.meta.env.BASE_URL}#/segui/${a}.${share.key}.${share.id}`
+}
+
+/** Interrompe un mio link: chi lo usa vede «non è più condiviso», gli altri link non cambiano. */
+export async function dropLink(tripId: string, a: string): Promise<void> {
+  const share = await db.shares.get(tripId)
+  if (!share) return
+  try {
+    await call('DELETE', `/link/${a}`, share)
+  } catch (e) {
+    if (!isStatus(e, 404)) throw e
+  }
+}
+
 export interface TeamInfo {
   /** Chi c'è: nome (o undefined se non l'ha ancora mandato), ruolo, sono io. */
   people: { mid: string; name?: string; ruolo: 'creatore' | 'base' | 'modifica'; me: boolean }[]
   /** Inviti in attesa, di chiunque. */
   pending: number
+  /** I miei link per chi segue (fase 5): id, quando l'ho creato, quante persone lo seguono. */
+  links: { a: string; at: number; n: number }[]
+  /** Quante persone seguono il viaggio, da tutti i link. */
+  followers: number
 }
 
 /**
@@ -821,7 +876,7 @@ export interface TeamInfo {
 export async function teamInfo(tripId: string): Promise<TeamInfo | undefined> {
   let share = await db.shares.get(tripId)
   if (!share?.v || (share.role !== 'owner' && share.role !== 'member') || isClosed(share) || share.ended) return undefined
-  let got: { io: string; m: [string, 'base' | 'modifica', number, number][]; i: [string, number][] }
+  let got: { io: string; m: [string, 'base' | 'modifica', number, number][]; i: [string, number][]; l?: [string, number, number][]; f?: number }
   try {
     const r = await call('GET', '/membri', share)
     if (!r) return undefined
@@ -843,6 +898,8 @@ export async function teamInfo(tripId: string): Promise<TeamInfo | undefined> {
       ...got.m.map(([mid, ruolo]) => ({ mid, name: mid === got.io ? getProfile().name : share.team?.[mid], ruolo, me: mid === got.io })),
     ],
     pending: got.i.length,
+    links: (got.l ?? []).map(([a, at, n]) => ({ a, at, n })),
+    followers: got.f ?? 0,
   }
 }
 
@@ -873,9 +930,9 @@ export async function join(code: { id: string; key: string; invite?: string }): 
     if (isStatus(e, 409)) throw new Error('Sei già in questo viaggio.')
     throw e
   }
-  // Le notifiche di chi seguiva: per ora niente notifiche fra chi viaggia (fase 5).
-  if (existing?.notify) await call('DELETE', `/sub/${existing.notify.sub}`, existing).catch(() => {})
+  // Le notifiche di chi seguiva restano (fase 5): l'iscrizione si rifà col permesso nuovo.
   await db.shares.put({ ...me, mid, v: `c${got.top}`, by: existing?.by })
+  if (existing?.notify) await resubscribe(tripId, existing).catch(() => {})
   prefetched.set(tripId, got)
   try {
     await pushShare(tripId)
@@ -888,7 +945,7 @@ export async function join(code: { id: string; key: string; invite?: string }): 
 }
 
 /** Inizia a seguire un viaggio; restituisce il suo id. */
-export async function follow(code: { id: string; key: string }): Promise<string> {
+export async function follow(code: { id: string; key: string; aad?: string }): Promise<string> {
   const probe: Share = { tripId: '', role: 'follow', ...code }
   const got = await fetchCards(probe, 0)
   if (!got) throw new Error('Viaggio non trovato: forse non è più condiviso.')
@@ -927,6 +984,24 @@ export function pullShare(tripId: string): Promise<void> {
 
 const ENDED = 'Il viaggio non è più condiviso, resta quello che hai già scaricato.'
 
+/**
+ * «SEGUITO DA N PERSONE» (fase 5). Chi segue si fa contare al massimo ogni
+ * COUNT_EVERY_MS, con un codice casuale suo (non dice niente di chi è) e il
+ * numero dell'ultima scheda scaricata. Chi viaggia vede quante persone
+ * seguono, e il server sa quando tutti hanno l'ultima versione (fase 6).
+ */
+const COUNT_EVERY_MS = 12 * 3_600_000
+async function countMe(share: Share, seq: number): Promise<void> {
+  if (Date.now() - (share.countedAt ?? 0) < COUNT_EVERY_MS) return
+  const fid = share.fid ?? randomB64url(16)
+  try {
+    await call('POST', '/letto', share, asJson({ f: fid, n: seq }))
+    await saveShare(share.tripId, share.id, { fid, countedAt: Date.now() })
+  } catch {
+    // Non importa: riprova al prossimo giro.
+  }
+}
+
 async function pullOnce(tripId: string): Promise<void> {
   const share = await db.shares.get(tripId)
   if (share?.role !== 'follow') return
@@ -941,6 +1016,7 @@ async function pullOnce(tripId: string): Promise<void> {
     const after = share.seq ?? 0
     const got = (after === 0 ? prefetched.get(tripId) : undefined) ?? (await fetchCards(share, after))
     if (!got) return void (await ended())
+    void countMe(share, got.top)
     // Nessuna scheda sul server: chi viaggia ha ancora l'app di prima.
     if (!got.top) return await pullIndex(share, save, ended)
     if (!got.list.length) {
@@ -1209,14 +1285,28 @@ export function notificationsSupported(): boolean {
 export async function setNotify(tripId: string, pref: { mode: NotifyMode; hour: number } | null): Promise<void> {
   const permission = pref ? Notification.requestPermission() : undefined
   const share = await db.shares.get(tripId)
-  if (share?.role !== 'follow') return
-  if (pref && share.ended) throw new Error(ENDED)
+  // Chi segue, e dalla fase 5 chi è nel viaggio insieme (col suo permesso: non riceve le sue foto).
+  if (!share || (share.role === 'owner' && !share.team)) return
+  if (pref && (share.ended || isClosed(share))) throw new Error(share.role === 'follow' ? ENDED : MEMBER_OUT)
   if (!pref) {
     if (share.notify) await call('DELETE', `/sub/${share.notify.sub}`, share)
     await db.shares.update(tripId, { notify: undefined })
     return
   }
   if ((await permission) !== 'granted') throw new Error("Notifiche non permesse. Si attivano nelle Impostazioni dell'iPhone › Notifiche › MyTrip.")
+  await subscribeHere(share, pref)
+}
+
+/** Chi seguiva ed entra nel viaggio con un invito: stesse notifiche, col permesso nuovo (il permesso c'è già). */
+async function resubscribe(tripId: string, old: Share): Promise<void> {
+  const share = await db.shares.get(tripId)
+  if (!share || !old.notify || Notification.permission !== 'granted') return
+  await call('DELETE', `/sub/${old.notify.sub}`, old).catch(() => {})
+  await subscribeHere(share, old.notify)
+}
+
+async function subscribeHere(share: Share, pref: { mode: NotifyMode; hour: number }): Promise<void> {
+  const tripId = share.tripId
   const reg = await navigator.serviceWorker.ready
   const sub = (await reg.pushManager.getSubscription()) ?? (await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: fromB64url(VAPID_PUBLIC) }))
   const json = sub.toJSON()

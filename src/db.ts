@@ -259,6 +259,14 @@ export interface Share {
   invites?: Record<string, number>
   /** Solo follow: tappe ricreate qui per foto arrivate senza la loro tappa (sync.ts). */
   fill?: string[]
+  /**
+   * Solo follow, da un link di un partecipante (fase 5): l'id del viaggio sul
+   * server, che serve a decifrare. `id` è quello del link, da cui si legge.
+   */
+  aad?: string
+  /** Solo follow (fase 5): codice casuale con cui questo telefono si fa contare fra chi segue, e quando l'ha fatto. */
+  fid?: string
+  countedAt?: number
   /** Solo owner: il server ha chiuso il link (per esempio scaduto). Si aspetta «Smetti di condividere». */
   closed?: boolean
 }

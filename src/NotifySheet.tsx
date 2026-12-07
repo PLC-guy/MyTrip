@@ -73,6 +73,7 @@ export default function NotifySheet({ share, onClose, leaving, swap }: { share: 
               {working ? 'Salvo…' : 'Salva'}
             </button>
           </div>
+          {share.role !== 'follow' && <p className="small">Le foto che aggiungi tu non ti mandano notifiche.</p>}
           <p className="small">Il testo della notifica viaggia cifrato: il server lo inoltra senza poterlo leggere.</p>
         </>
       )}

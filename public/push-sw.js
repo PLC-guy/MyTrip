@@ -1,5 +1,5 @@
 /**
- * NOTIFICHE DEI VIAGGI SEGUITI (caricato dal service worker con importScripts,
+ * NOTIFICHE DEI VIAGGI SEGUITI E DEI VIAGGI INSIEME (caricato dal service worker con importScripts,
  * vedi `workbox.importScripts` in vite.config.ts).
  *
  * Il server inoltra { s: id del viaggio condiviso, d: 1 se è il riepilogo del
@@ -43,17 +43,21 @@ async function onPush(event) {
   try {
     const data = event.data.json()
     const shares = (await idb('shares', (s) => s.getAll())) ?? []
-    const share = shares.find((x) => x.id === data.s && x.role === 'follow')
+    // Chi segue, e dalla fase 5 anche chi è nel viaggio insieme. `aad` = id del
+    // viaggio per chi segue dal link di un partecipante (vedi `tripKey` in sync.ts).
+    const share = shares.find((x) => x.id === data.s)
     if (share) {
       tripId = share.tripId
       const trip = await idb('trips', (s) => s.get(tripId))
       if (trip?.name) title = trip.name
       let photos = 0
       const places = []
+      const who = []
       for (const c of data.m ?? []) {
         try {
-          const msg = await open(share.key, unb64u(c), `${data.s}/n`)
+          const msg = await open(share.key, unb64u(c), `${share.aad ?? share.id}/n`)
           photos += msg.n ?? 0
+          if (typeof msg.b === 'string' && !who.includes(msg.b)) who.push(msg.b)
           for (const p of msg.p ?? []) if (!places.includes(p)) places.push(p)
         } catch {
           // Un messaggio illeggibile non ferma gli altri.
@@ -62,6 +66,8 @@ async function onPush(event) {
       if (photos > 0) {
         const where = places.length ? ` · ${places.slice(0, 3).join(', ')}${places.length > 3 ? '…' : ''}` : ''
         body = `${photos === 1 ? '1 foto nuova' : `${photos} foto nuove`}${data.d ? ' oggi' : ''}${where}`
+        // Viaggio insieme: chi le ha aggiunte («Bruno: 3 foto nuove · …»).
+        if (who.length) body = `${who.slice(0, 2).join(' e ')}${who.length > 2 ? ' e altri' : ''}: ${body}`
       }
     }
   } catch {

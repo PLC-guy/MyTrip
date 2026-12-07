@@ -155,6 +155,14 @@ const MID = /^[A-Za-z0-9_-]{8}$/
  * entrato per primo.
  */
 const AWAY_MS = 30 * 86_400_000
+/**
+ * Fase 5: link per chi segue di ogni partecipante, al massimo LINKS_EACH a
+ * testa e LINKS_MAX per viaggio. Chi segue si fa contare al massimo
+ * READERS_MAX volte per viaggio (un telefono = un codice, vedi `readers`).
+ */
+const LINKS_EACH = 5
+const LINKS_MAX = 30
+const READERS_MAX = 200
 
 /** Errore con il suo codice HTTP, da mostrare senza dettagli interni. */
 class Refused extends Error {
@@ -219,7 +227,7 @@ export default {
         if (!env.ADMIN_KEY || !(await sameSecret(req.headers.get('Authorization') ?? '', `Bearer ${env.ADMIN_KEY}`))) return reply('non autorizzato', 403)
         return reply(JSON.stringify(await statusReport(env)), 200, { 'Content-Type': 'application/json' })
       }
-      if ((m = new RegExp(`^/s/${ID}/sub$`).exec(path)) && req.method === 'POST') return answer(await tripOf(env, m[1]).subscribe(m[1], await validSub(await req.json())))
+      if ((m = new RegExp(`^/s/${ID}/sub$`).exec(path)) && req.method === 'POST') return answer(await tripOf(env, m[1]).subscribe(m[1], await validSub(await req.json()), bearer(req)))
       if ((m = new RegExp(`^/s/${ID}/sub/([A-Za-z0-9_-]{43})$`).exec(path)) && req.method === 'DELETE') return answer(await tripOf(env, m[1]).unsubscribe(m[1], m[2]))
       // «Ci sono ancora» di chi viaggia, creatore o partecipante (vedi SCADENZA
       // più sotto): basta che uno si faccia vivo e il viaggio resta aperto.
@@ -246,6 +254,19 @@ export default {
         return reply(text ?? TEXTS[code], code, code === 200 ? { 'Content-Type': 'application/json' } : {})
       }
       if ((m = new RegExp(`^/s/${ID}/esci$`).exec(path)) && req.method === 'POST') return answer(await tripOf(env, m[1]).leave(m[1], bearer(req)))
+      // FASE 5: link per chi segue di un partecipante (`a` = id del link, scelto dal telefono).
+      if ((m = new RegExp(`^/s/${ID}/link$`).exec(path)) && req.method === 'POST') {
+        const { a } = await req.json().catch(() => ({}))
+        if (typeof a !== 'string' || !new RegExp(`^${ID}$`).test(a) || a === m[1]) return reply('link non valido', 400)
+        return answer(await tripOf(env, m[1]).addLink(m[1], bearer(req), a))
+      }
+      if ((m = new RegExp(`^/s/${ID}/link/${ID}$`).exec(path)) && req.method === 'DELETE') return answer(await tripOf(env, m[1]).dropLink(m[1], bearer(req), m[2]))
+      // Chi segue si fa contare: `f` codice casuale del telefono, `n` ultima scheda scaricata.
+      if ((m = new RegExp(`^/s/${ID}/letto$`).exec(path)) && req.method === 'POST') {
+        const { f, n } = await req.json().catch(() => ({}))
+        if (typeof f !== 'string' || !new RegExp(`^${ID}$`).test(f) || !Number.isSafeInteger(n) || n < 0) return reply('non valido', 400)
+        return answer(await tripOf(env, m[1]).readBy(m[1], f, n))
+      }
       // FASE 4, solo il creatore: ruolo di un partecipante, escluderlo, passargli il ruolo di creatore.
       if ((m = new RegExp(`^/s/${ID}/(ruolo|escludi|passa)$`).exec(path)) && req.method === 'POST') {
         const x = await req.json().catch(() => ({}))
@@ -362,6 +383,59 @@ export class Viaggio extends DurableObject {
     this.sql = ctx.storage.sql
   }
 
+  /**
+   * ⚠️ LINK PER CHI SEGUE (fase 5). Un link di un partecipante è un archivio a
+   * parte, con solo `stato.alias` = id del viaggio: chi segue legge da qui e
+   * la richiesta passa al viaggio, che controlla che il link sia ancora nella
+   * sua tabella `link`. Chi segue non vede mai l'id del viaggio dal server.
+   * Restituisce l'id del viaggio, null per un link interrotto, undefined se
+   * questo archivio non è un link.
+   */
+  via() {
+    const s = this.state()
+    if (!s?.alias) return undefined
+    return s.chiuso ? null : s.alias
+  }
+
+  /** Il viaggio accetta questo link? (`a` undefined = letto col suo id). Senza attese. */
+  linkOk(a) {
+    if (a === undefined) return true
+    this.linkTables()
+    return this.sql.exec('SELECT 1 FROM link WHERE a = ?', a).toArray().length > 0
+  }
+
+  linkTables() {
+    if (!this.lt) {
+      this.sql.exec('CREATE TABLE IF NOT EXISTS link (a TEXT PRIMARY KEY, mid TEXT, nato INTEGER)')
+      this.sql.exec('CREATE TABLE IF NOT EXISTS lettori (f TEXT PRIMARY KEY, via TEXT, seq INTEGER, visto INTEGER)')
+      this.lt = true
+    }
+  }
+
+  /** Iscritti alle notifiche: da chi segue con un link (`via`) e dai partecipanti (`mid`). */
+  subsTable() {
+    if (!this.sv) {
+      const cols = this.sql.exec('PRAGMA table_info(iscritti)').toArray().map((r) => r.name)
+      if (!cols.includes('via')) this.sql.exec('ALTER TABLE iscritti ADD COLUMN via TEXT')
+      if (!cols.includes('mid')) this.sql.exec('ALTER TABLE iscritti ADD COLUMN mid TEXT')
+      this.sv = true
+    }
+  }
+
+  /** Nasce un link: solo su un id mai visto. */
+  async makeAlias(a, id) {
+    if (this.state()) return false
+    this.sql.exec('CREATE TABLE IF NOT EXISTS stato (k TEXT PRIMARY KEY, v)')
+    this.s = {}
+    this.set('id', a)
+    this.set('alias', id)
+    return true
+  }
+
+  async endAlias() {
+    if (this.via()) this.set('chiuso', Date.now())
+  }
+
   /** Lo stato in memoria; `null` = qui questo viaggio non esiste. */
   state() {
     if (this.s === undefined) {
@@ -381,7 +455,8 @@ export class Viaggio extends DurableObject {
     this.sql.exec('CREATE TABLE IF NOT EXISTS pezzi (nome TEXT, parte INTEGER, dati BLOB, PRIMARY KEY (nome, parte))')
     // Foto di un viaggio arrivato da KV non ancora portate qui.
     this.sql.exec('CREATE TABLE IF NOT EXISTS in_kv (nome TEXT PRIMARY KEY)')
-    this.sql.exec('CREATE TABLE IF NOT EXISTS iscritti (h TEXT PRIMARY KEY, endpoint TEXT, p256dh TEXT, auth TEXT, modo TEXT, ora INTEGER, fuso TEXT, ultima INTEGER, giorno TEXT, coda TEXT)')
+    this.sql.exec('CREATE TABLE IF NOT EXISTS iscritti (h TEXT PRIMARY KEY, endpoint TEXT, p256dh TEXT, auth TEXT, modo TEXT, ora INTEGER, fuso TEXT, ultima INTEGER, giorno TEXT, coda TEXT, via TEXT, mid TEXT)')
+    this.sv = true
     this.s = {}
     this.set('id', id)
     this.set('origine', origine)
@@ -391,7 +466,7 @@ export class Viaggio extends DurableObject {
   /** 'aperto', 'chiuso' (per sempre) o 'ignoto' (id mai visto). */
   async status(id) {
     const s = this.state()
-    if (s) return s.chiuso ? 'chiuso' : 'aperto'
+    if (s) return s.alias ? 'link' : s.chiuso ? 'chiuso' : 'aperto'
     // Qui non c'è: forse è un viaggio del server di prima. Si guarda una volta sola.
     this.old ??= this.fromKV(id).catch((e) => {
       this.old = undefined
@@ -426,7 +501,7 @@ export class Viaggio extends DurableObject {
     for (const [h, x] of Object.entries(subs)) {
       if (typeof x?.endpoint !== 'string' || typeof x.keys?.p256dh !== 'string' || typeof x.keys?.auth !== 'string') continue
       this.sql.exec(
-        'INSERT INTO iscritti VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(h) DO NOTHING',
+        'INSERT INTO iscritti (h, endpoint, p256dh, auth, modo, ora, fuso, ultima, giorno, coda) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(h) DO NOTHING',
         h,
         x.endpoint,
         x.keys.p256dh,
@@ -479,13 +554,17 @@ export class Viaggio extends DurableObject {
     return this.c
   }
 
-  async read(id, nome) {
-    if ((await this.status(id)) !== 'aperto') return null
+  async read(id, nome, a) {
+    const v = this.via()
+    if (v !== undefined) return v && tripOf(this.env, v).read(v, nome, id)
+    if ((await this.status(id)) !== 'aperto' || !this.linkOk(a)) return null
     return this.load(nome) ?? (this.inKV(nome) ? this.env.KV.get(`${id}/${nome}`, 'arrayBuffer') : null)
   }
 
-  async version(id) {
-    if ((await this.status(id)) !== 'aperto') return null
+  async version(id, a) {
+    const v = this.via()
+    if (v !== undefined) return v && tripOf(this.env, v).version(v, id)
+    if ((await this.status(id)) !== 'aperto' || !this.linkOk(a)) return null
     return this.s.versione ?? null
   }
 
@@ -564,8 +643,10 @@ export class Viaggio extends DurableObject {
    * poi per ogni scheda u16 lunghezza del nome, nome, u32 numero, i32
    * lunghezza dei dati (-1 = tolta), dati. `null` = viaggio non condiviso.
    */
-  async cards(id, after) {
-    if ((await this.status(id)) !== 'aperto') return null
+  async cards(id, after, a) {
+    const v = this.via()
+    if (v !== undefined) return v && tripOf(this.env, v).cards(v, after, id)
+    if ((await this.status(id)) !== 'aperto' || !this.linkOk(a)) return null
     this.cardsTable()
     const parts = []
     let size = 5
@@ -699,7 +780,7 @@ export class Viaggio extends DurableObject {
 
   /** Chi è questo permesso, in un viaggio aperto: `{ mid, ruolo }` o null. Senza attese. */
   whoHere(h) {
-    if (!h || !this.s || this.s.chiuso) return null
+    if (!h || !this.s || this.s.chiuso || this.s.alias) return null
     this.teamTables()
     if (this.s.permesso === h) return { mid: CREATOR, ruolo: 'creatore' }
     return this.sql.exec('SELECT mid, ruolo FROM membri WHERE h = ?', h).toArray()[0] ?? null
@@ -758,6 +839,70 @@ export class Viaggio extends DurableObject {
   drop(mid) {
     this.sql.exec('DELETE FROM membri WHERE mid = ?', mid)
     this.sql.exec('DELETE FROM inviti WHERE da = ?', mid)
+    // I suoi link per chi segue si interrompono, e le sue notifiche finiscono (fase 5).
+    this.linkTables()
+    this.subsTable()
+    for (const { a } of this.sql.exec('SELECT a FROM link WHERE mid = ?', mid).toArray()) this.unlink(a)
+    this.sql.exec('DELETE FROM iscritti WHERE mid = ?', mid)
+  }
+
+  /** Link interrotto: chi lo usava non legge più e non riceve più notifiche. Senza attese. */
+  unlink(a) {
+    this.sql.exec('DELETE FROM link WHERE a = ?', a)
+    this.sql.exec('DELETE FROM iscritti WHERE via = ?', a)
+    this.sql.exec('DELETE FROM lettori WHERE via = ?', a)
+    // Il link stesso si chiude dopo (`dropLink`); intanto il viaggio non lo accetta più.
+  }
+
+  /** Un partecipante (o il creatore) crea un suo link per chi segue. */
+  async addLink(id, token, a) {
+    const io = await this.who(id, token)
+    if (!io) return [403]
+    this.linkTables()
+    const n = this.sql.exec('SELECT COUNT(*) AS n, COALESCE(SUM(mid = ?), 0) AS miei FROM link', io.mid).one()
+    if (n.miei >= LINKS_EACH || n.n >= LINKS_MAX) return [409, 'troppi']
+    if (!(await tripOf(this.env, a).makeAlias(a, id))) return [409, 'esiste']
+    // Durante l'attesa il viaggio può essere stato chiuso, o io escluso.
+    const ancora = this.whoHere(await digestOf(token))
+    if (!ancora) {
+      await tripOf(this.env, a).endAlias()
+      return [403]
+    }
+    this.sql.exec('INSERT INTO link VALUES (?, ?, ?)', a, ancora.mid, Date.now())
+    return [200]
+  }
+
+  /** Interrompe un link: solo chi l'ha creato. */
+  async dropLink(id, token, a) {
+    const io = await this.who(id, token)
+    if (!io) return [403]
+    this.linkTables()
+    this.subsTable()
+    const r = this.sql.exec('SELECT mid FROM link WHERE a = ?', a).toArray()[0]
+    if (!r) return [404]
+    if (r.mid !== io.mid) return [403]
+    this.unlink(a)
+    await tripOf(this.env, a).endAlias()
+    return [200]
+  }
+
+  /**
+   * Chi segue si fa contare (al massimo ogni 12 ore, dall'app): un codice
+   * casuale per telefono, il link da cui legge e fin dove ha scaricato.
+   * Serve a «Seguito da N persone» e, in fase 6, a sapere quando tutti hanno
+   * l'ultima versione. Chi non si fa vivo da 30 giorni non conta più.
+   */
+  async readBy(id, f, n, a) {
+    const v = this.via()
+    if (v !== undefined) return v ? tripOf(this.env, v).readBy(v, f, n, id) : [404]
+    if ((await this.status(id)) !== 'aperto' || !this.linkOk(a)) return [404]
+    this.linkTables()
+    const now = Date.now()
+    this.sql.exec('DELETE FROM lettori WHERE visto < ?', now - AWAY_MS)
+    const c = this.sql.exec('SELECT COUNT(*) AS n, COALESCE(SUM(f = ?), 0) AS mio FROM lettori', f).one()
+    if (!c.mio && c.n >= READERS_MAX) return [200]
+    this.sql.exec('INSERT INTO lettori VALUES (?, ?, ?, ?) ON CONFLICT(f) DO UPDATE SET via = excluded.via, seq = excluded.seq, visto = excluded.visto', f, a ?? null, n, now)
+    return [200]
   }
 
   /**
@@ -776,6 +921,12 @@ export class Viaggio extends DurableObject {
     this.sql.exec('DELETE FROM autori WHERE mid = ?', mid)
     this.sql.exec('UPDATE inviti SET da = ? WHERE da = ?', nuovo, CREATOR)
     this.sql.exec('UPDATE inviti SET da = ? WHERE da = ?', CREATOR, mid)
+    this.linkTables()
+    this.subsTable()
+    for (const t of ['link', 'iscritti']) {
+      this.sql.exec(`UPDATE ${t} SET mid = ? WHERE mid = ?`, nuovo, CREATOR)
+      this.sql.exec(`UPDATE ${t} SET mid = ? WHERE mid = ?`, CREATOR, mid)
+    }
     this.sql.exec('DELETE FROM membri WHERE mid = ?', mid)
     // Il creatore di prima resta il primo entrato.
     this.sql.exec("INSERT INTO membri VALUES (?, ?, 'modifica', 0, ?)", nuovo, this.s.permesso, this.s.visto_c ?? Date.now())
@@ -832,10 +983,16 @@ export class Viaggio extends DurableObject {
     if (!io) return [403]
     this.touch(io)
     this.headcount()
+    this.linkTables()
+    const since = Date.now() - AWAY_MS
+    const per = Object.fromEntries(this.sql.exec('SELECT via, COUNT(*) AS n FROM lettori WHERE visto >= ? GROUP BY via', since).toArray().map((r) => [r.via ?? '', r.n]))
     return [
       200,
       JSON.stringify({
         io: io.mid,
+        // Fase 5: i miei link per chi segue [id, nato, persone], e chi segue in tutto.
+        l: this.sql.exec('SELECT a, nato FROM link WHERE mid = ? ORDER BY nato', io.mid).toArray().map((r) => [r.a, r.nato, per[r.a] ?? 0]),
+        f: Object.values(per).reduce((x, y) => x + y, 0),
         m: this.sql.exec('SELECT mid, ruolo, entrato, visto FROM membri ORDER BY entrato').toArray().map((r) => [r.mid, r.ruolo, r.entrato, r.visto]),
         i: this.sql.exec('SELECT d, scade FROM inviti ORDER BY scade').toArray().map((r) => [r.d, r.scade]),
       }),
@@ -910,6 +1067,9 @@ export class Viaggio extends DurableObject {
       this.sql.exec('DROP TABLE IF EXISTS membri')
       this.sql.exec('DROP TABLE IF EXISTS inviti')
       this.sql.exec('DROP TABLE IF EXISTS autori')
+      this.sql.exec('DROP TABLE IF EXISTS link')
+      this.sql.exec('DROP TABLE IF EXISTS lettori')
+      this.lt = false
       this.kt = false
       this.kc = undefined
       this.tt = false
@@ -945,14 +1105,25 @@ export class Viaggio extends DurableObject {
 
   // --- Notifiche ---------------------------------------------------------------
 
-  async subscribe(id, x) {
+  /**
+   * Iscrizione alle notifiche. Da un link (`a`): le notifiche portano l'id
+   * del link. Col permesso di un partecipante (fase 5): non riceve le
+   * notifiche delle foto che manda lui.
+   */
+  async subscribe(id, x, token, a) {
+    const v = this.via()
+    if (v !== undefined) return v ? tripOf(this.env, v).subscribe(v, x, '', id) : [404, 'viaggio non condiviso']
+    const h = token ? await digestOf(token) : null
     // Solo viaggi condivisi adesso: niente iscrizioni a id inventati o revocati.
-    if ((await this.status(id)) !== 'aperto') return [404, 'viaggio non condiviso']
+    if ((await this.status(id)) !== 'aperto' || !this.linkOk(a)) return [404, 'viaggio non condiviso']
+    const io = h ? this.whoHere(h) : null
+    if (token && !io) return [403]
+    this.subsTable()
     const c = this.sql.exec('SELECT COUNT(*) AS n, COALESCE(SUM(h = ?), 0) AS mia FROM iscritti', x.h).one()
     if (!c.mia && c.n >= SUBS_MAX) return [429, 'troppe iscrizioni']
     // Chi cambia modalità o ora tiene la sua coda e l'ultima notifica.
     this.sql.exec(
-      "INSERT INTO iscritti VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, '[]') ON CONFLICT(h) DO UPDATE SET endpoint = excluded.endpoint, p256dh = excluded.p256dh, auth = excluded.auth, modo = excluded.modo, ora = excluded.ora, fuso = excluded.fuso",
+      "INSERT INTO iscritti (h, endpoint, p256dh, auth, modo, ora, fuso, ultima, giorno, coda, via, mid) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, '[]', ?, ?) ON CONFLICT(h) DO UPDATE SET endpoint = excluded.endpoint, p256dh = excluded.p256dh, auth = excluded.auth, modo = excluded.modo, ora = excluded.ora, fuso = excluded.fuso, via = excluded.via, mid = excluded.mid",
       x.h,
       x.endpoint,
       x.p256dh,
@@ -960,19 +1131,26 @@ export class Viaggio extends DurableObject {
       x.mode,
       x.hour,
       x.tz,
+      a ?? null,
+      io?.mid ?? null,
     )
     return [200]
   }
 
   async unsubscribe(id, h) {
+    const v = this.via()
+    if (v !== undefined) return v ? tripOf(this.env, v).unsubscribe(v, h) : [200]
     if ((await this.status(id)) === 'aperto') this.sql.exec('DELETE FROM iscritti WHERE h = ?', h)
     return [200]
   }
 
   /** Novità da chi viaggia: in coda per ogni iscritto; «a ogni novità» parte subito se è passato GAP_MS. */
   async notify(id, token, c) {
-    if (!(await this.allowed(id, token))) return [403]
-    const righe = this.sql.exec('SELECT h, coda FROM iscritti').toArray()
+    const io = await this.who(id, token)
+    if (!io) return [403]
+    this.subsTable()
+    // Chi manda non riceve la notifica delle sue foto (fase 5).
+    const righe = this.sql.exec('SELECT h, coda FROM iscritti WHERE mid IS NULL OR mid != ?', io.mid).toArray()
     if (!righe.length) return [200, 'nessuno']
     for (const r of righe) this.sql.exec('UPDATE iscritti SET coda = ? WHERE h = ?', JSON.stringify([...JSON.parse(r.coda), c].slice(-QUEUE_MAX)), r.h)
     // Prima la sveglia: se l'invio qui sotto si interrompe, ci pensa lei.
@@ -1007,7 +1185,7 @@ export class Viaggio extends DurableObject {
       }
       let status = 0
       try {
-        status = await sendPush(this.env, { endpoint: s.endpoint, keys: { p256dh: s.p256dh, auth: s.auth } }, JSON.stringify({ s: id, d: riepilogo ? 1 : 0, m: coda }))
+        status = await sendPush(this.env, { endpoint: s.endpoint, keys: { p256dh: s.p256dh, auth: s.auth } }, JSON.stringify({ s: s.via ?? id, d: riepilogo ? 1 : 0, m: coda }))
       } catch {
         // Iscrizione guasta (chiavi illeggibili): si toglie.
         status = 410
