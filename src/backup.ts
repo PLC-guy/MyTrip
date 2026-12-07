@@ -101,7 +101,7 @@ async function build(kind: ExportFile['kind'], trips: Trip[], onProgress?: Progr
   const stops = await db.stops.where('tripId').anyOf(ids).toArray()
   const photoIds = await db.photos.where('tripId').anyOf(ids).primaryKeys()
   const routes = await db.routes.where('tripId').anyOf(ids).toArray()
-  const shares = kind === 'backup' ? (await db.shares.where('tripId').anyOf(ids).toArray()).filter((s) => s.role === 'follow') : []
+  const shares = kind === 'backup' ? (await db.shares.where('tripId').anyOf(ids).toArray()).filter(kept) : []
   const tripFiles: TripFile[] = []
   for (const t of trips) tripFiles.push({ ...t, coverImage: t.coverImage ? await blobToDataUrl(t.coverImage) : undefined })
 
@@ -432,7 +432,18 @@ export interface ParsedImport {
  * importa anche su un secondo telefono, e si chiuderebbe il link di chi è
  * ancora in viaggio. I viaggi seguiti si riprendono: sono in sola lettura, e un
  * link morto risulta subito «non è più condiviso».
+ *
+ * VIAGGI INSIEME NEL BACKUP (fase 6, 7/12/2026): si riprendono anche quelli in
+ * cui sono entrato con un invito, col mio permesso: senza, dopo un ripristino
+ * non si poteva più rientrare (il viaggio c'era già sul telefono). Se nel
+ * frattempo sono uscito o mi hanno escluso, il server lo dice al primo giro e
+ * il viaggio resta solo da guardare. ⚠️ Come per i viaggi seguiti, vale solo
+ * il ripristino dei propri backup: un «backup» costruito da altri potrebbe
+ * far mandare le foto aggiunte dopo a un viaggio insieme scelto da loro.
  */
+/** Condivisioni che il backup tiene: viaggi seguiti e viaggi insieme in cui sono entrato (mai quelle che ho creato). */
+const kept = (s: Share) => s.role === 'follow' || (s.role === 'member' && typeof s.token === 'string' && typeof s.id === 'string')
+
 export async function readImport(file: File): Promise<ParsedImport> {
   const photos: PhotoInfo[] = []
   const head = await readFile(file, (p) => {
@@ -440,7 +451,7 @@ export async function readImport(file: File): Promise<ParsedImport> {
     delete info.thumb
     photos.push(info as PhotoInfo)
   })
-  const shares = head.kind === 'backup' && Array.isArray(head.shares) ? head.shares.filter((s) => s.role === 'follow') : []
+  const shares = head.kind === 'backup' && Array.isArray(head.shares) ? head.shares.filter(kept) : []
   return { data: { ...head, photos, shares }, file }
 }
 
@@ -587,7 +598,7 @@ async function writeImport(data: ParsedImport['data'], file: File, withShares: b
   const already = new Set((await db.trips.bulkGet(data.trips.map((t) => t.id))).flatMap((t) => (t ? [t.id] : [])))
   const taken = new Set((await db.shares.toArray()).map((s) => s.tripId))
   const shares = (withShares && data.kind === 'backup' ? (data.shares ?? []) : [])
-    .filter((s) => s.role === 'follow' && fileTrips.has(s.tripId) && !already.has(s.tripId) && !taken.has(s.tripId))
+    .filter((s) => kept(s) && fileTrips.has(s.tripId) && !already.has(s.tripId) && !taken.has(s.tripId))
     .map((s) => (s.notify && s.notify.sub !== mine ? { ...s, notify: undefined } : s))
 
   // Gli id sono quelli dell'esportazione: se l'app li ha già mostrati, gli

@@ -113,7 +113,9 @@ export default function TripScreen({ id, initialStop, go }: { id: string; initia
    */
   const member = share?.role === 'member'
   const followed = share?.role === 'follow'
-  const readOnly = followed || (member && share.ruolo !== 'modifica')
+  // Fase 6: il creatore ha chiuso il viaggio, per chi è entrato con un invito resta solo da guardare.
+  const finished = member && !!share.finished
+  const readOnly = followed || finished || (member && share.ruolo !== 'modifica')
   const together = member || !!share?.team
   const notifyButton = (
     <button className="btn ghost" onClick={() => swapTo({ kind: 'notify' })}>
@@ -478,7 +480,7 @@ export default function TripScreen({ id, initialStop, go }: { id: string; initia
         </div>
       )}
 
-      {!followed && !share?.ended && (
+      {!followed && !share?.ended && !finished && (
       <div style={{ marginTop: 14 }}>
         <label className="btn">
           <IconPhotos /> Aggiungi foto
@@ -676,7 +678,7 @@ export default function TripScreen({ id, initialStop, go }: { id: string; initia
           photos={byStop.get(stop.id) ?? []}
           color={trip.color}
           readOnly={readOnly}
-          ownPhotos={member}
+          ownPhotos={member && !finished}
           prev={data.stops[stopIndex - 1]}
           next={data.stops[stopIndex + 1]}
           onClose={() => setOpenStop(undefined)}
@@ -853,7 +855,7 @@ export default function TripScreen({ id, initialStop, go }: { id: string; initia
                 )}
                 {!share?.ended && (
                   <>
-                    {(followed || (member && !share?.closed)) && notifyButton}
+                    {(followed || (member && !share?.closed && !finished)) && notifyButton}
                     <button className="btn ghost" disabled={checking || sync.busy} onClick={() => void refreshNow()}>{checking || sync.busy ? 'Controllo le novità…' : 'Aggiorna ora'}</button>
                     {checked && <p className="small" role="status" style={{ margin: 0, textAlign: 'center' }}>{checked}</p>}
                   </>
@@ -864,7 +866,9 @@ export default function TripScreen({ id, initialStop, go }: { id: string; initia
               <p className="small">
                 {share?.ended
                   ? 'Non è più condiviso, resta quello che hai già scaricato. Ora esiste solo su questo telefono, tienilo nel backup.'
-                  : member
+                  : finished
+                    ? "Il viaggio è chiuso, da qui solo da guardare. Le ultime novità arrivano quando apri l'app."
+                    : member
                     ? 'Puoi aggiungere le tue foto e togliere quelle che hai aggiunto tu. Le novità degli altri arrivano da sole quando apri l\'app.'
                     : 'Segui questo viaggio in sola lettura. Le novità arrivano da sole quando apri l\'app.'}
               </p>

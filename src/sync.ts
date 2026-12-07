@@ -94,6 +94,7 @@ function explain(status: number): string {
   // Link chiuso: per esempio scaduto dopo 30 giorni senza aprire l'app (`stillHere`).
   if (status === 403) return LINK_CLOSED
   if (status === 413) return 'Il viaggio è troppo grande per essere condiviso.'
+  if (status === 410) return FINISHED
   if (status === 409) return 'Qualcun altro sta cambiando il viaggio. Riprovo tra poco da solo.'
   return 'Il server non risponde. Riprovo più tardi da solo.'
 }
@@ -121,6 +122,12 @@ const isStatus = (e: unknown, ...codes: number[]) => e instanceof ServerError &&
 const isRefused = (e: unknown) => isStatus(e, 403) && !(e as ServerError).body.startsWith('{')
 /** Per chi è entrato con un invito: il server non lo lascia più scrivere. */
 const MEMBER_OUT = 'Non puoi più aggiungere foto a questo viaggio. Resta quello che hai già scaricato.'
+/** Viaggio insieme chiuso dal creatore (fase 6). */
+const FINISHED = 'Il viaggio è chiuso, da qui solo da guardare.'
+/** … e cancellato dal server quando tutti hanno avuto le ultime novità. */
+const FINISHED_GONE = 'Il viaggio è chiuso e tutti hanno ricevuto le ultime novità. Resta sul tuo telefono.'
+/** Il server non mi riconosce più: perché, detto a chi viaggia. */
+const outMessage = (share: Share) => (share.finished ? FINISHED_GONE : share.role === 'member' || share.team ? MEMBER_OUT : LINK_CLOSED)
 /** Link chiuso sul server: vecchie condivisioni avevano solo il testo dell'errore. */
 const isClosed = (share: Share) => !!share.closed || share.error === LINK_CLOSED
 
@@ -256,7 +263,7 @@ async function openCard(share: Share, k: string, data: ArrayBuffer): Promise<unk
  * le schede (in ordine) e l'ultimo numero del viaggio, o null se il viaggio
  * non è più condiviso. Formato a byte: vedi `cards` in worker.js.
  */
-async function fetchCards(share: Share, after: number): Promise<{ list: Card[]; top: number } | null> {
+async function fetchCards(share: Share, after: number): Promise<{ list: Card[]; top: number; finished?: boolean } | null> {
   const list: Card[] = []
   let top = after
   for (;;) {
@@ -265,7 +272,9 @@ async function fetchCards(share: Share, after: number): Promise<{ list: Card[]; 
     const buf = await r.arrayBuffer()
     const view = new DataView(buf)
     top = view.getUint32(0)
-    const more = view.getUint8(4) === 1
+    // Primo bit: ci sono altre pagine. Secondo, solo nell'ultima: viaggio chiuso dal creatore (fase 6).
+    const flags = view.getUint8(4)
+    const more = (flags & 1) === 1
     let i = 5
     const dec = new TextDecoder()
     while (i < buf.byteLength) {
@@ -278,7 +287,7 @@ async function fetchCards(share: Share, after: number): Promise<{ list: Card[]; 
       i += Math.max(len, 0)
       after = seq
     }
-    if (!more) return { list, top }
+    if (!more) return { list, top, finished: (flags & 2) === 2 }
   }
 }
 
@@ -375,6 +384,8 @@ async function pushOnce(tripId: string): Promise<void> {
     if (now?.id !== share.id) return
     share = now
   }
+  // Viaggio chiuso dal creatore (fase 6): si riceve e basta, poi lo si dice al server.
+  if (share.finished) return void (await markRead(share))
   const me = share
   const trip = await db.trips.get(tripId)
   if (!trip) return
@@ -566,8 +577,13 @@ async function pushOnce(tripId: string): Promise<void> {
     if (changed || v !== share.v || share.error || known !== share.seq) await save({ sent, cards, v, note, at: Date.now(), error: undefined, ...(together ? { seq: known } : {}) })
     retryLater(tripId)
   } catch (e) {
+    // Il creatore ha chiuso il viaggio mentre mandavo (fase 6): da qui solo da guardare.
+    if (together && isStatus(e, 410)) {
+      await save({ finished: share.finished ?? Date.now(), error: undefined })
+      return
+    }
     const closed = isRefused(e)
-    const error = closed && (share.role === 'member' || share.team) ? MEMBER_OUT : e instanceof Error ? e.message : String(e)
+    const error = closed && (share.role === 'member' || share.team) ? outMessage(share) : e instanceof Error ? e.message : String(e)
     // Schede rifiutate una per una: forse il creatore mi ha tolto la modifica.
     if (together && isStatus(e, 403) && !closed) void teamInfo(tripId).catch(() => {})
     // ⚠️ Si scrive solo se qualcosa è cambiato davvero (revisione di robustezza
@@ -610,9 +626,12 @@ async function catchUp(share: Share): Promise<boolean> {
   const got = (after === 0 ? prefetched.get(tripId) : undefined) ?? (await fetchCards(share, after))
   if (!got) {
     // Il creatore ha chiuso il viaggio: resta quello che c'è sul telefono.
-    if (share.role === 'member') await save({ ended: share.ended ?? Date.now(), error: ENDED })
-    return share.role === 'owner'
+    if (share.role === 'member') await save({ ended: share.ended ?? Date.now(), error: share.finished ? FINISHED_GONE : ENDED })
+    // Chiuso da me e cancellato dal server (fase 6): tutti hanno l'ultima versione.
+    else if (share.finished) await save({ closed: true, error: FINISHED_GONE })
+    return share.role === 'owner' && !share.finished
   }
+  if (got.finished && !share.finished) await save({ finished: Date.now() })
   const cards = { ...(share.cards ?? {}) }
   const full = share.role === 'member' && !after
   const theirs = full ? got.list : got.list.filter((c) => !(cards[c.k] && cards[c.k][1] >= c.seq))
@@ -742,7 +761,7 @@ const asJson = (x: unknown) => new TextEncoder().encode(JSON.stringify(x))
 
 /** Posso invitare? Il creatore e chi ha la modifica, in un viaggio già sul server. */
 export function canInvite(share: Share | undefined): boolean {
-  return !!share?.v && !isClosed(share) && !share.ended && (share.role === 'owner' || (share.role === 'member' && share.ruolo === 'modifica'))
+  return !!share?.v && !isClosed(share) && !share.ended && !share.finished && (share.role === 'owner' || (share.role === 'member' && share.ruolo === 'modifica'))
 }
 
 /**
@@ -867,6 +886,9 @@ export interface TeamInfo {
   links: { a: string; at: number; n: number }[]
   /** Quante persone seguono il viaggio, da tutti i link. */
   followers: number
+  /** Fase 6: quando il creatore ha chiuso il viaggio (0 = aperto), e quanti devono ancora ricevere le ultime novità. */
+  finished: number
+  missing: number
 }
 
 /**
@@ -876,16 +898,17 @@ export interface TeamInfo {
 export async function teamInfo(tripId: string): Promise<TeamInfo | undefined> {
   let share = await db.shares.get(tripId)
   if (!share?.v || (share.role !== 'owner' && share.role !== 'member') || isClosed(share) || share.ended) return undefined
-  let got: { io: string; m: [string, 'base' | 'modifica', number, number][]; i: [string, number][]; l?: [string, number, number][]; f?: number }
+  let got: { io: string; m: [string, 'base' | 'modifica', number, number][]; i: [string, number][]; l?: [string, number, number][]; f?: number; x?: number; r?: number }
   try {
     const r = await call('GET', '/membri', share)
     if (!r) return undefined
     got = await r.json()
   } catch (e) {
     // Fuori dal viaggio: escluso, o assente da 30 giorni (fase 4).
-    if (isRefused(e)) await db.shares.update(tripId, { error: share.role === 'member' || share.team ? MEMBER_OUT : LINK_CLOSED, closed: true })
+    if (isRefused(e)) await db.shares.update(tripId, { error: outMessage(share), closed: true })
     throw e
   }
+  if (got.x && !share.finished) await db.shares.update(tripId, { finished: Date.now() })
   const mine = got.m.find((x) => x[0] === got.io)
   share = await becomeWho(share, got.io, mine?.[1])
   const pending = new Set(got.i.map((x) => x[0]))
@@ -900,6 +923,36 @@ export async function teamInfo(tripId: string): Promise<TeamInfo | undefined> {
     pending: got.i.length,
     links: (got.l ?? []).map(([a, at, n]) => ({ a, at, n })),
     followers: got.f ?? 0,
+    finished: got.x ?? 0,
+    missing: got.r ?? 0,
+  }
+}
+
+/**
+ * ⚠️ CHIUDERE IL VIAGGIO INSIEME (fase 6, solo il creatore). Prima parte ciò
+ * che resta da mandare, poi il server non accetta più niente da nessuno. Chi
+ * viaggia e chi segue ricevono le ultime novità, poi il viaggio si cancella
+ * dal server (quando tutti le hanno, o dopo 60 giorni). Sul telefono resta.
+ */
+export async function finishTrip(tripId: string): Promise<void> {
+  await pushShare(tripId)
+  const share = await db.shares.get(tripId)
+  if (share?.role !== 'owner' || !share.v || isClosed(share)) throw new Error('Il viaggio non è condiviso.')
+  if (share.error) throw new Error(share.error)
+  await call('POST', '/fine', share)
+  await db.shares.update(tripId, { finished: Date.now() })
+}
+
+/** Partecipante in un viaggio chiuso: dice al server fin dove ha scaricato (fase 6). */
+async function markRead(share: Share): Promise<void> {
+  const now = await db.shares.get(share.tripId)
+  if (now?.id !== share.id || now.role !== 'member' || now.ended || isClosed(now) || now.seq === undefined || now.seq === now.readSeq) return
+  const fid = now.fid ?? randomB64url(16)
+  try {
+    await call('POST', '/letto', now, asJson({ f: fid, n: now.seq }))
+    await saveShare(now.tripId, now.id, { fid, readSeq: now.seq })
+  } catch {
+    // Riprova al prossimo giro.
   }
 }
 
@@ -991,12 +1044,13 @@ const ENDED = 'Il viaggio non è più condiviso, resta quello che hai già scari
  * seguono, e il server sa quando tutti hanno l'ultima versione (fase 6).
  */
 const COUNT_EVERY_MS = 12 * 3_600_000
-async function countMe(share: Share, seq: number): Promise<void> {
-  if (Date.now() - (share.countedAt ?? 0) < COUNT_EVERY_MS) return
+async function countMe(share: Share, seq: number, finished = false): Promise<void> {
+  // Viaggio chiuso (fase 6): appena ho l'ultima scheda, perché il server sa quando cancellarlo.
+  if (finished ? share.readSeq === seq : Date.now() - (share.countedAt ?? 0) < COUNT_EVERY_MS) return
   const fid = share.fid ?? randomB64url(16)
   try {
     await call('POST', '/letto', share, asJson({ f: fid, n: seq }))
-    await saveShare(share.tripId, share.id, { fid, countedAt: Date.now() })
+    await saveShare(share.tripId, share.id, { fid, countedAt: Date.now(), ...(finished ? { readSeq: seq } : {}) })
   } catch {
     // Non importa: riprova al prossimo giro.
   }
@@ -1011,20 +1065,24 @@ async function pullOnce(tripId: string): Promise<void> {
   if (share.ended) return
   const save = (patch: Partial<Share>) => saveShare(tripId, share.id, patch)
   // Chi viaggia ha smesso di condividere: da qui il viaggio vive solo su questo telefono.
-  const ended = () => save({ ended: share.ended ?? Date.now(), error: ENDED })
+  const ended = () => save({ ended: share.ended ?? Date.now(), error: share.finished ? FINISHED_GONE : ENDED })
   try {
     const after = share.seq ?? 0
     const got = (after === 0 ? prefetched.get(tripId) : undefined) ?? (await fetchCards(share, after))
     if (!got) return void (await ended())
-    void countMe(share, got.top)
+    if (!got.finished) void countMe(share, got.top)
+    else if (!share.finished) await save({ finished: Date.now() })
     // Nessuna scheda sul server: chi viaggia ha ancora l'app di prima.
     if (!got.top) return await pullIndex(share, save, ended)
     if (!got.list.length) {
       if (share.error) await save({ error: undefined })
+      if (got.finished) await countMe(share, got.top, true)
       return
     }
     setStatus(tripId, { busy: true })
     await applyCards(share, save, got, after === 0)
+    // Viaggio chiuso: le ultime novità sono qui, il server lo sappia (fase 6).
+    if (got.finished) await countMe((await db.shares.get(tripId)) ?? share, got.top, true)
   } catch (e) {
     await save({ error: e instanceof Error ? e.message : String(e) })
   }
@@ -1254,7 +1312,7 @@ async function pullIndex(share: Share, save: (patch: Partial<Share>) => Promise<
 }
 
 /** Schede scaricate da `follow`, riusate dal primo giro: niente doppio scaricamento. */
-const prefetched = new Map<string, { list: Card[]; top: number }>()
+const prefetched = new Map<string, { list: Card[]; top: number; finished?: boolean }>()
 
 function withoutSize(p: PhotoMeta): Omit<Photo, 'thumb'> {
   const copy: Partial<PhotoMeta> = { ...p }
@@ -1430,7 +1488,7 @@ async function stillHere(): Promise<void> {
     try {
       await call('POST', '/vivo', s)
     } catch (e) {
-      if (isStatus(e, 403)) await db.shares.update(s.tripId, { error: s.role === 'member' || s.team ? MEMBER_OUT : LINK_CLOSED, closed: true })
+      if (isStatus(e, 403)) await db.shares.update(s.tripId, { error: outMessage(s), closed: true })
       else ok = false
       continue
     }

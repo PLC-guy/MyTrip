@@ -269,6 +269,13 @@ export interface Share {
   countedAt?: number
   /** Solo owner: il server ha chiuso il link (per esempio scaduto). Si aspetta «Smetti di condividere». */
   closed?: boolean
+  /**
+   * Viaggio insieme chiuso dal creatore (fase 6): da quando lo so. Da lì il
+   * viaggio è solo da guardare, per tutti. `readSeq` = l'ultima scheda che ho
+   * detto al server di avere: quando tutti hanno l'ultima, si cancella.
+   */
+  finished?: number
+  readSeq?: number
 }
 
 export const db = new Dexie('mytrip') as Dexie & {

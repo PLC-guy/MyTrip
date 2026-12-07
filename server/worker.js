@@ -163,6 +163,12 @@ const AWAY_MS = 30 * 86_400_000
 const LINKS_EACH = 5
 const LINKS_MAX = 30
 const READERS_MAX = 200
+/**
+ * Fase 6: un viaggio insieme chiuso dal creatore resta da guardare finché
+ * tutti (partecipanti e chi segue e si fa contare) hanno l'ultima scheda, al
+ * massimo KEEP_MS. Poi si cancella come «Smetti di condividere».
+ */
+const KEEP_MS = 60 * 86_400_000
 
 /** Errore con il suo codice HTTP, da mostrare senza dettagli interni. */
 class Refused extends Error {
@@ -265,8 +271,10 @@ export default {
       if ((m = new RegExp(`^/s/${ID}/letto$`).exec(path)) && req.method === 'POST') {
         const { f, n } = await req.json().catch(() => ({}))
         if (typeof f !== 'string' || !new RegExp(`^${ID}$`).test(f) || !Number.isSafeInteger(n) || n < 0) return reply('non valido', 400)
-        return answer(await tripOf(env, m[1]).readBy(m[1], f, n))
+        return answer(await tripOf(env, m[1]).readBy(m[1], f, n, undefined, bearer(req)))
       }
+      // FASE 6: il creatore chiude il viaggio insieme (resta da guardare, poi si cancella).
+      if ((m = new RegExp(`^/s/${ID}/fine$`).exec(path)) && req.method === 'POST') return answer(await tripOf(env, m[1]).finish(m[1], bearer(req)))
       // FASE 4, solo il creatore: ruolo di un partecipante, escluderlo, passargli il ruolo di creatore.
       if ((m = new RegExp(`^/s/${ID}/(ruolo|escludi|passa)$`).exec(path)) && req.method === 'POST') {
         const x = await req.json().catch(() => ({}))
@@ -585,6 +593,8 @@ export class Viaggio extends DurableObject {
     }
     const io = this.s && !this.s.chiuso ? this.whoHere(h) : null
     if (!io) return [403]
+    // Viaggio chiuso dal creatore (fase 6): da qui solo da guardare.
+    if (this.s.finito) return [410, 'finito']
     if (nome === 'm') {
       // L'indice di prima: solo il creatore (le app di prima).
       if (io.mid !== CREATOR) return [403]
@@ -670,7 +680,9 @@ export class Viaggio extends DurableObject {
     }
     const top = new DataView(new ArrayBuffer(5))
     top.setUint32(0, this.s.seq ?? 0)
-    top.setUint8(4, more)
+    // Secondo bit, solo nell'ultima pagina: il creatore ha chiuso il viaggio
+    // (fase 6). Le app di prima guardano solo «=== 1» e non lo vedono.
+    top.setUint8(4, more || (this.s.finito ? 2 : 0))
     return joinAll([new Uint8Array(top.buffer), ...parts]).buffer
   }
 
@@ -693,6 +705,8 @@ export class Viaggio extends DurableObject {
     }
     const io = this.s && !this.s.chiuso ? this.whoHere(h) : null
     if (!io) return [403]
+    // Viaggio chiuso dal creatore (fase 6): da qui solo da guardare.
+    if (this.s.finito) return [410, 'finito']
     // Da qui niente attese: il gruppo entra tutto insieme.
     this.cardsTable()
     const now = new Map()
@@ -771,7 +785,9 @@ export class Viaggio extends DurableObject {
 
   teamTables() {
     if (!this.tt) {
-      this.sql.exec('CREATE TABLE IF NOT EXISTS membri (mid TEXT PRIMARY KEY, h TEXT UNIQUE, ruolo TEXT, entrato INTEGER, visto INTEGER)')
+      this.sql.exec('CREATE TABLE IF NOT EXISTS membri (mid TEXT PRIMARY KEY, h TEXT UNIQUE, ruolo TEXT, entrato INTEGER, visto INTEGER, seq INTEGER)')
+      // Fase 6: fin dove ha scaricato. Gli archivi di prima prendono la colonna adesso.
+      if (!this.sql.exec('PRAGMA table_info(membri)').toArray().some((r) => r.name === 'seq')) this.sql.exec('ALTER TABLE membri ADD COLUMN seq INTEGER')
       this.sql.exec('CREATE TABLE IF NOT EXISTS inviti (d TEXT PRIMARY KEY, da TEXT, scade INTEGER)')
       this.sql.exec('CREATE TABLE IF NOT EXISTS autori (nome TEXT PRIMARY KEY, mid TEXT)')
       this.tt = true
@@ -830,7 +846,8 @@ export class Viaggio extends DurableObject {
     // Viaggi nati prima della fase 4: il conto parte da adesso.
     if (this.s.visto_c == null) this.set('visto_c', now)
     for (const r of this.sql.exec('SELECT mid FROM membri WHERE visto < ?', now - AWAY_MS).toArray()) this.drop(r.mid)
-    if (this.s.visto_c >= now - AWAY_MS) return
+    // Viaggio chiuso (fase 6): il ruolo non passa più a nessuno.
+    if (this.s.finito || this.s.visto_c >= now - AWAY_MS) return
     const next = this.sql.exec("SELECT mid FROM membri ORDER BY ruolo = 'modifica' DESC, entrato LIMIT 1").toArray()[0]
     if (next) this.drop(this.handTo(next.mid))
   }
@@ -858,6 +875,8 @@ export class Viaggio extends DurableObject {
   async addLink(id, token, a) {
     const io = await this.who(id, token)
     if (!io) return [403]
+    // Viaggio chiuso dal creatore (fase 6): da qui solo da guardare.
+    if (this.s.finito) return [410, 'finito']
     this.linkTables()
     const n = this.sql.exec('SELECT COUNT(*) AS n, COALESCE(SUM(mid = ?), 0) AS miei FROM link', io.mid).one()
     if (n.miei >= LINKS_EACH || n.n >= LINKS_MAX) return [409, 'troppi']
@@ -892,16 +911,58 @@ export class Viaggio extends DurableObject {
    * Serve a «Seguito da N persone» e, in fase 6, a sapere quando tutti hanno
    * l'ultima versione. Chi non si fa vivo da 30 giorni non conta più.
    */
-  async readBy(id, f, n, a) {
+  async readBy(id, f, n, a, token) {
     const v = this.via()
     if (v !== undefined) return v ? tripOf(this.env, v).readBy(v, f, n, id) : [404]
+    const h = token ? await digestOf(token) : null
     if ((await this.status(id)) !== 'aperto' || !this.linkOk(a)) return [404]
     this.linkTables()
     const now = Date.now()
+    // Un partecipante (fase 6): si segna fin dove ha scaricato, non conta fra chi segue.
+    const io = h ? this.whoHere(h) : null
+    if (io) {
+      if (io.mid !== CREATOR) this.sql.exec('UPDATE membri SET seq = ? WHERE mid = ?', n, io.mid)
+      return this.s.finito ? this.maybeDone(id) : [200]
+    }
     this.sql.exec('DELETE FROM lettori WHERE visto < ?', now - AWAY_MS)
     const c = this.sql.exec('SELECT COUNT(*) AS n, COALESCE(SUM(f = ?), 0) AS mio FROM lettori', f).one()
     if (!c.mio && c.n >= READERS_MAX) return [200]
     this.sql.exec('INSERT INTO lettori VALUES (?, ?, ?, ?) ON CONFLICT(f) DO UPDATE SET via = excluded.via, seq = excluded.seq, visto = excluded.visto', f, a ?? null, n, now)
+    return this.s.finito ? this.maybeDone(id) : [200]
+  }
+
+  /**
+   * ⚠️ CHIUDERE UN VIAGGIO INSIEME (fase 6, scelta dell'utente del 7/12/2026).
+   * Lo chiude solo il creatore. Da lì niente scritture (410), ma le letture
+   * continuano: chi viaggia e chi segue ricevono le ultime novità. Il viaggio
+   * si cancella quando tutti i partecipanti e tutti quelli che seguono e si
+   * fanno contare hanno l'ultima scheda (`maybeDone`), o dopo KEEP_MS (sveglia).
+   * Chi segue con un'app che non si fa contare non viene aspettato.
+   */
+  async finish(id, token) {
+    const io = await this.who(id, token)
+    if (io?.mid !== CREATOR) return [403]
+    if (this.s.finito) return [200]
+    this.set('finito', Date.now())
+    this.set('fine_seq', this.s.seq ?? 0)
+    this.sql.exec('DELETE FROM inviti')
+    await this.wake()
+    return this.maybeDone(id)
+  }
+
+  /** Quanti (partecipanti e chi segue e si fa contare) non hanno ancora l'ultima scheda. */
+  missing() {
+    this.teamTables()
+    this.linkTables()
+    const fine = this.s.fine_seq ?? 0
+    return this.sql.exec('SELECT COUNT(*) AS n FROM membri WHERE COALESCE(seq, 0) < ?', fine).one().n + this.sql.exec('SELECT COUNT(*) AS n FROM lettori WHERE visto >= ? AND seq < ?', Date.now() - AWAY_MS, fine).one().n
+  }
+
+  /** Tutti hanno l'ultima scheda? Allora il viaggio si cancella. */
+  async maybeDone(id) {
+    if (!this.s.finito || this.s.chiuso || this.missing()) return [200]
+    const resti = await this.closeHere()
+    await counter(this.env).shareEnded(id, !resti)
     return [200]
   }
 
@@ -929,7 +990,7 @@ export class Viaggio extends DurableObject {
     }
     this.sql.exec('DELETE FROM membri WHERE mid = ?', mid)
     // Il creatore di prima resta il primo entrato.
-    this.sql.exec("INSERT INTO membri VALUES (?, ?, 'modifica', 0, ?)", nuovo, this.s.permesso, this.s.visto_c ?? Date.now())
+    this.sql.exec("INSERT INTO membri (mid, h, ruolo, entrato, visto) VALUES (?, ?, 'modifica', 0, ?)", nuovo, this.s.permesso, this.s.visto_c ?? Date.now())
     this.set('permesso', m.h)
     this.set('visto_c', m.visto)
     return nuovo
@@ -939,6 +1000,8 @@ export class Viaggio extends DurableObject {
   async setRole(id, token, mid, ruolo) {
     const io = await this.who(id, token)
     if (io?.mid !== CREATOR) return [403]
+    // Viaggio chiuso dal creatore (fase 6): da qui solo da guardare.
+    if (this.s.finito) return [410, 'finito']
     if (!this.sql.exec('SELECT 1 FROM membri WHERE mid = ?', mid).toArray().length) return [404]
     this.sql.exec('UPDATE membri SET ruolo = ? WHERE mid = ?', ruolo, mid)
     return [200]
@@ -948,6 +1011,8 @@ export class Viaggio extends DurableObject {
   async exclude(id, token, mid) {
     const io = await this.who(id, token)
     if (io?.mid !== CREATOR) return [403]
+    // Viaggio chiuso dal creatore (fase 6): da qui solo da guardare.
+    if (this.s.finito) return [410, 'finito']
     if (!this.sql.exec('SELECT 1 FROM membri WHERE mid = ?', mid).toArray().length) return [404]
     this.drop(mid)
     return [200]
@@ -957,6 +1022,8 @@ export class Viaggio extends DurableObject {
   async handOver(id, token, mid) {
     const io = await this.who(id, token)
     if (io?.mid !== CREATOR) return [403]
+    // Viaggio chiuso dal creatore (fase 6): da qui solo da guardare.
+    if (this.s.finito) return [410, 'finito']
     if (!this.sql.exec('SELECT 1 FROM membri WHERE mid = ?', mid).toArray().length) return [404]
     return [200, JSON.stringify({ mid: this.handTo(mid) })]
   }
@@ -965,6 +1032,8 @@ export class Viaggio extends DurableObject {
   async invite(id, token, d) {
     const io = await this.who(id, token)
     if (!io || io.ruolo === 'base') return [403]
+    // Viaggio chiuso dal creatore (fase 6): da qui solo da guardare.
+    if (this.s.finito) return [410, 'finito']
     if (this.headcount() >= MAX_TEAM) return [409, 'pieno']
     this.sql.exec('INSERT INTO inviti VALUES (?, ?, ?) ON CONFLICT(d) DO NOTHING', d, io.mid, Date.now() + INVITE_MS)
     return [200]
@@ -995,6 +1064,9 @@ export class Viaggio extends DurableObject {
         f: Object.values(per).reduce((x, y) => x + y, 0),
         m: this.sql.exec('SELECT mid, ruolo, entrato, visto FROM membri ORDER BY entrato').toArray().map((r) => [r.mid, r.ruolo, r.entrato, r.visto]),
         i: this.sql.exec('SELECT d, scade FROM inviti ORDER BY scade').toArray().map((r) => [r.d, r.scade]),
+        // Fase 6: quando il creatore ha chiuso il viaggio, e quanti devono ancora scaricare.
+        x: this.s.finito ?? 0,
+        r: this.s.finito ? this.missing() : 0,
       }),
     ]
   }
@@ -1012,7 +1084,7 @@ export class Viaggio extends DurableObject {
     if (!this.sql.exec('SELECT 1 FROM inviti WHERE d = ?', d).toArray().length) return [404]
     const mid = b64u(crypto.getRandomValues(new Uint8Array(6)))
     this.sql.exec('DELETE FROM inviti WHERE d = ?', d)
-    this.sql.exec("INSERT INTO membri VALUES (?, ?, 'base', ?, ?)", mid, h, Date.now(), Date.now())
+    this.sql.exec("INSERT INTO membri (mid, h, ruolo, entrato, visto) VALUES (?, ?, 'base', ?, ?)", mid, h, Date.now(), Date.now())
     return [200, JSON.stringify({ mid })]
   }
 
@@ -1027,6 +1099,8 @@ export class Viaggio extends DurableObject {
   async remove(id, nome, token) {
     const io = await this.who(id, token)
     if (!io || (nome === 'm' && io.mid !== CREATOR)) return [403]
+    // Viaggio chiuso dal creatore (fase 6): da qui solo da guardare.
+    if (this.s.finito) return [410, 'finito']
     if (io.ruolo === 'base' && this.authorOf(nome) !== io.mid) return [403]
     // Tolta da chiunque: chi la rimette ne diventa l'autore.
     this.sql.exec('DELETE FROM autori WHERE nome = ?', nome)
@@ -1087,6 +1161,8 @@ export class Viaggio extends DurableObject {
     if (che === 'ignoto') return false
     // Revocato col server di prima: qui non c'è niente, in KV forse sì.
     if (!this.s) return true
+    // Chiuso dal creatore (fase 6): lo cancella la sua sveglia, dopo KEEP_MS.
+    if (this.s.finito && !this.s.chiuso && Date.now() < this.s.finito + KEEP_MS) return 'aspetta'
     return this.closeHere()
   }
 
@@ -1095,11 +1171,17 @@ export class Viaggio extends DurableObject {
     const status = await this.status(id)
     if (status !== 'aperto') return { status }
     const old = this.sql.exec('SELECT COUNT(*) AS n FROM in_kv').one().n
+    const has = (t) => this.sql.exec('SELECT 1 FROM sqlite_master WHERE name = ?', t).toArray().length > 0
     return {
       status,
       photos: this.sql.exec("SELECT COUNT(*) AS n FROM pezzi WHERE parte = 0 AND nome != 'm'").one().n + old,
       old,
       subs: this.sql.exec('SELECT COUNT(*) AS n FROM iscritti').one().n,
+      // Viaggi insieme (fasi 3–6): persone oltre al creatore, link, chi segue, chiuso dal creatore.
+      team: has('membri') ? this.sql.exec('SELECT COUNT(*) AS n FROM membri').one().n : 0,
+      links: has('link') ? this.sql.exec('SELECT COUNT(*) AS n FROM link').one().n : 0,
+      readers: has('lettori') ? this.sql.exec('SELECT COUNT(*) AS n FROM lettori WHERE visto >= ?', Date.now() - AWAY_MS).one().n : 0,
+      finito: this.s.finito ?? null,
     }
   }
 
@@ -1148,6 +1230,8 @@ export class Viaggio extends DurableObject {
   async notify(id, token, c) {
     const io = await this.who(id, token)
     if (!io) return [403]
+    // Viaggio chiuso dal creatore (fase 6): da qui solo da guardare.
+    if (this.s.finito) return [410, 'finito']
     this.subsTable()
     // Chi manda non riceve la notifica delle sue foto (fase 5).
     const righe = this.sql.exec('SELECT h, coda FROM iscritti WHERE mid IS NULL OR mid != ?', io.mid).toArray()
@@ -1214,13 +1298,20 @@ export class Viaggio extends DurableObject {
   async wake() {
     const foto = this.sql.exec('SELECT 1 FROM in_kv LIMIT 1').toArray().length > 0
     const code = this.sql.exec("SELECT 1 FROM iscritti WHERE coda != '[]' LIMIT 1").toArray().length > 0
-    if (foto) await this.ctx.storage.setAlarm(Date.now() + MOVE_MS)
-    else if (code) await this.ctx.storage.setAlarm((Math.floor(Date.now() / GAP_MS) + 1) * GAP_MS)
+    let t = foto ? Date.now() + MOVE_MS : code ? (Math.floor(Date.now() / GAP_MS) + 1) * GAP_MS : null
+    // Viaggio insieme chiuso: la sveglia lo cancella dopo KEEP_MS (fase 6).
+    if (this.s?.finito && !this.s.chiuso) t = Math.min(t ?? Infinity, this.s.finito + KEEP_MS)
+    if (t !== null) await this.ctx.storage.setAlarm(t)
   }
 
   async alarm() {
     const s = this.state()
-    if (!s || s.chiuso) return
+    if (!s || s.chiuso || s.alias) return
+    if (s.finito && Date.now() >= s.finito + KEEP_MS) {
+      const resti = await this.closeHere()
+      await counter(this.env).shareEnded(s.id, !resti)
+      return
+    }
     // Un guasto momentaneo non deve fermare la sveglia: si riprova alla prossima.
     await this.flush(s.id, false).catch(() => {})
     await this.moveSome(s.id).catch(() => {})
@@ -1279,6 +1370,11 @@ const EXPIRE_BUDGET = 300
 async function expireShares(env) {
   for (const id of await counter(env).stale(EXPIRE_DAYS)) {
     const resti = await tripOf(env, id).expire(id)
+    // Viaggio insieme chiuso che aspetta chi deve ancora scaricare (fase 6).
+    if (resti === 'aspetta') {
+      await counter(env).shareSeen(id)
+      continue
+    }
     await counter(env).shareEnded(id, !resti)
   }
   let budget = EXPIRE_BUDGET
@@ -1537,7 +1633,7 @@ async function statusReport(env) {
     if (r.status === 'chiuso') await counter(env).shareEnded(c.id, false)
     if (r.status !== 'aperto') continue
     // Solo l'inizio del codice: basta a distinguerli, e la pagina non dà il link.
-    shares.push({ id: c.id.slice(0, 6), photos: r.photos, old: r.old, subs: r.subs, first: c.primo, last: c.ultimo })
+    shares.push({ id: c.id.slice(0, 6), photos: r.photos, old: r.old, subs: r.subs, team: r.team, links: r.links, readers: r.readers, finito: r.finito, first: c.primo, last: c.ultimo })
   }
   return { now: Date.now(), telefoni, shares, more: Math.max(0, aperte - condivisioni.length), revoked: chiuse }
 }
@@ -1741,10 +1837,12 @@ async function load() {
   } else h += '<p class="small">Nessuna.</p>'
   h += '<h2>Viaggi condivisi adesso: ' + d.shares.length + '</h2>'
   if (d.shares.length) {
-    h += '<table><tr><th>Codice</th><th>Foto</th><th>Notifiche</th><th>Ultimo aggiornamento</th></tr>'
+    h += '<table><tr><th>Codice</th><th>Foto</th><th>Notifiche</th><th>Insieme</th><th>Ultimo aggiornamento</th></tr>'
     for (const s of d.shares.sort((a, b) => (b.last || 0) - (a.last || 0))) {
       const age = s.last ? Math.floor((d.now - s.last) / DAY) : null
-      h += '<tr><td>' + esc(s.id) + '…</td><td>' + esc(s.photos) + '</td><td>' + s.subs + '</td><td' + (age !== null && age > 14 ? ' class="old"' : '') + '>' + fmt(s.last) + (age ? ' · ' + age + ' g fa' : '') + '</td></tr>'
+      // Viaggi insieme: persone (creatore compreso), link dei partecipanti, chi segue e si fa contare, chiuso.
+      const insieme = s.team ? (s.team + 1) + ' persone' + (s.links ? ' · ' + s.links + ' link' : '') + (s.finito ? ' · chiuso' : '') : ''
+      h += '<tr><td>' + esc(s.id) + '…</td><td>' + esc(s.photos) + '</td><td>' + s.subs + (s.readers ? '<br><span class="small">' + s.readers + ' seguono</span>' : '') + '</td><td>' + insieme + '</td><td' + (age !== null && age > 14 ? ' class="old"' : '') + '>' + fmt(s.last) + (age ? ' · ' + age + ' g fa' : '') + '</td></tr>'
     }
     h += '</table>'
   }

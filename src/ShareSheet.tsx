@@ -3,7 +3,7 @@ import { useLiveQuery } from 'dexie-react-hooks'
 import { db, type Trip } from './db'
 import { fmtStamp } from './format'
 import Sheet from './Sheet'
-import { cancelInvites, canInvite, createLink, dropLink, exclude, followLink, handOver, invite, MAX_TEAM, setRole, startSharing, stopSharing, teamInfo, useSyncStatus, type TeamInfo } from './sync'
+import { cancelInvites, canInvite, createLink, dropLink, exclude, finishTrip, followLink, handOver, invite, MAX_TEAM, setRole, startSharing, stopSharing, teamInfo, useSyncStatus, type TeamInfo } from './sync'
 import { QrCode } from './Qr'
 
 /**
@@ -101,6 +101,8 @@ export default function ShareSheet({ trip, onClose, leaving, swap }: { trip: Tri
           <div className="note-box" style={{ marginTop: 10 }}>
             {share.error ? (
               <>⚠️ {share.error}</>
+            ) : share.finished ? (
+              <>Viaggio chiuso · resta da guardare</>
             ) : status.busy ? (
               'Carico le novità…'
             ) : (
@@ -171,6 +173,7 @@ function Team({ trip }: { trip: Trip }) {
   const [follow, setFollow] = useState<string>()
   const [qr, setQr] = useState(false)
   const [stop, setStop] = useState<string>()
+  const [end, setEnd] = useState(false)
   useEffect(() => {
     let alive = true
     teamInfo(trip.id).then(
@@ -213,12 +216,14 @@ function Team({ trip }: { trip: Trip }) {
   const mine = Object.keys(share?.invites ?? {}).length
   const nameOf = (p: TeamInfo['people'][number]) => (p.me ? `${p.name ?? 'Tu'} (tu)` : (p.name ?? 'Qualcuno senza nome'))
   // Fase 4: il creatore dà e toglie la modifica, esclude, passa il suo ruolo.
-  const boss = share?.role === 'owner'
+  // Fase 6: chiuso dal creatore, da qui niente comandi.
+  const finished = !!share?.finished
+  const boss = share?.role === 'owner' && !finished
   const together = !!info && info.people.length > 1
   const picked = info?.people.find((p) => p.mid === pick && !p.me)
 
   // Fase 5: chi è entrato con un invito crea i SUOI link per chi segue, e interrompe solo quelli.
-  const ownLinks = share?.role === 'member' && !!info
+  const ownLinks = share?.role === 'member' && !!info && !finished
   const followers = info?.followers ?? 0
 
   async function sendFollow() {
@@ -289,6 +294,16 @@ function Team({ trip }: { trip: Trip }) {
         </>
       )}
       <h3>Viaggia insieme</h3>
+      {finished && (
+        <div className="note-box" style={{ marginBottom: 10 }}>
+          Il viaggio è chiuso, da qui solo da guardare.
+          {info && info.missing > 0 && (
+            <p className="small" style={{ margin: '6px 0 0' }}>
+              {info.missing === 1 ? '1 persona deve' : `${info.missing} persone devono`} ancora ricevere le ultime novità. Poi il viaggio si cancella dal server, al più tardi dopo 60 giorni.
+            </p>
+          )}
+        </div>
+      )}
       {may && <p className="small">Invita chi viaggia con te. Potrà aggiungere le sue foto al viaggio e vedere quelle di tutti.</p>}
       {followers > 0 && <p className="small">📡 Seguito da {followers === 1 ? '1 persona' : `${followers} persone`}</p>}
       {info && together && (
@@ -340,7 +355,7 @@ function Team({ trip }: { trip: Trip }) {
         </div>
       )}
       {boss && together && !picked && <p className="small">Chi può modificare cambia anche tappe, locali e foto degli altri, e invita altre persone.</p>}
-      {together && <p className="small">Chi non apre l'app per 30 giorni esce dal viaggio, le sue foto restano.</p>}
+      {together && !finished && <p className="small">Chi non apre l'app per 30 giorni esce dal viaggio, le sue foto restano.</p>}
       {may && (
         <div className="stack">
           {link ? (
@@ -361,6 +376,21 @@ function Team({ trip }: { trip: Trip }) {
             <button className="btn ghost" disabled={working} onClick={() => void run(() => cancelInvites(trip.id))}>
               {mine === 1 ? 'Annulla il tuo invito in attesa' : 'Annulla i tuoi inviti in attesa'}
             </button>
+          )}
+        </div>
+      )}
+      {boss && together && !picked && (
+        <div className="stack" style={{ marginTop: 10 }}>
+          {!end ? (
+            <button className="btn ghost" disabled={working} onClick={() => setEnd(true)}>Chiudi il viaggio</button>
+          ) : (
+            <>
+              <p className="small" style={{ margin: 0 }}>
+                Nessuno potrà più aggiungere o cambiare niente nel viaggio condiviso. Chi viaggia con te e chi segue ricevono le ultime novità, poi il viaggio si cancella dal server ma resta sui telefoni.
+              </p>
+              <button className="btn danger" disabled={working} onClick={() => void run(async () => { await finishTrip(trip.id); setEnd(false) })}>Chiudi il viaggio</button>
+              <button className="btn ghost" onClick={() => setEnd(false)}>Annulla</button>
+            </>
           )}
         </div>
       )}
