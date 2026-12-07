@@ -26,6 +26,16 @@ import { setBusy } from './update'
  *   Prima c'era un indice unico (`m`) riscritto intero a ogni modifica: resta
  *   solo per leggere i viaggi di chi non ha ancora aggiornato l'app
  *   (`pullIndex`). Chi aggiorna manda le schede una volta, le miniature no.
+ * - ⚠️ VIAGGI INSIEME (fase 3, 7/12/2026). Il creatore (`owner`) invita una
+ *   persona alla volta (`invite`): il link porta, oltre a id e chiave, un
+ *   segreto che vale una volta sola. Chi entra (`join`, `member`) sceglie il
+ *   suo permesso di scrittura. Chi scrive in un viaggio insieme scarica PRIMA
+ *   le schede degli altri (`catchUp`), poi manda le sue. Un partecipante base
+ *   manda solo le sue foto e tappe e il suo nome (`m/<codice>`); il server
+ *   rifiuta il resto (worker.js). Due che cambiano la stessa cosa insieme: il
+ *   secondo riceve 409, riscarica e riprova: vince chi arriva prima al server.
+ *   Anche scaricando prima di mandare, una modifica degli altri prende il posto
+ *   di una mia sulla stessa cosa non ancora partita.
  * - ⚠️ Niente invio in sottofondo su iOS: le novità partono con l'app aperta;
  *   senza rete si riprova al ritorno della connessione o al prossimo avvio.
  */
@@ -84,6 +94,7 @@ function explain(status: number): string {
   // Link chiuso: per esempio scaduto dopo 30 giorni senza aprire l'app (`stillHere`).
   if (status === 403) return LINK_CLOSED
   if (status === 413) return 'Il viaggio è troppo grande per essere condiviso.'
+  if (status === 409) return 'Qualcun altro sta cambiando il viaggio. Riprovo tra poco da solo.'
   return 'Il server non risponde. Riprovo più tardi da solo.'
 }
 const LINK_CLOSED = "Il link non funziona più. Succede per esempio dopo 30 giorni senza aprire l'app. Smetti di condividere e ricomincia."
@@ -102,6 +113,14 @@ class ServerError extends Error {
   }
 }
 const isStatus = (e: unknown, ...codes: number[]) => e instanceof ServerError && codes.includes(e.status)
+/**
+ * Permesso rifiutato davvero (link chiuso, persona esclusa), non schede che il
+ * server non mi lascia scrivere: quelle arrivano col loro elenco (`{"k":…}`),
+ * e sarebbe un errore dell'app, non un link morto.
+ */
+const isRefused = (e: unknown) => isStatus(e, 403) && !(e as ServerError).body.startsWith('{')
+/** Per chi è entrato con un invito: il server non lo lascia più scrivere. */
+const MEMBER_OUT = 'Non puoi più aggiungere foto a questo viaggio. Resta quello che hai già scaricato.'
 /** Link chiuso sul server: vecchie condivisioni avevano solo il testo dell'errore. */
 const isClosed = (share: Share) => !!share.closed || share.error === LINK_CLOSED
 
@@ -113,7 +132,7 @@ async function call(method: 'GET' | 'PUT' | 'POST' | 'DELETE', path: string, sha
       body,
       cache: 'no-store',
       headers: {
-        ...(method !== 'GET' && share.token ? { Authorization: `Bearer ${share.token}` } : {}),
+        ...((method !== 'GET' || path === '/membri') && share.token ? { Authorization: `Bearer ${share.token}` } : {}),
         ...(version ? { 'X-Version': version } : {}),
       },
     })
@@ -121,7 +140,7 @@ async function call(method: 'GET' | 'PUT' | 'POST' | 'DELETE', path: string, sha
     throw new Error('Serve la connessione. Riprovo appena torna.')
   }
   if (r.status === 404 && method === 'GET') return null
-  if (!r.ok) throw new ServerError(r.status, r.status === 409 ? await r.text().catch(() => '') : '')
+  if (!r.ok) throw new ServerError(r.status, r.status === 409 || r.status === 403 ? await r.text().catch(() => '') : '')
   return r
 }
 
@@ -282,6 +301,26 @@ function packCards(items: { k: string; base: number; data: Uint8Array | null }[]
   return out
 }
 
+/**
+ * Le schede di questo viaggio come le vede questo telefono: nome → testo.
+ * La stessa funzione per mandare e per segnare ciò che arriva dagli altri,
+ * così un'impronta segnata dopo lo scaricamento coincide con quella che il
+ * giro dopo calcolerebbe (e niente torna indietro al server).
+ */
+function wanted(share: Share, trip: Trip, stops: Stop[], routes: Route[], photos: Photo[], sent: Record<string, number>): Map<string, string> {
+  const want = new Map<string, string>()
+  // Il nome nella scheda del viaggio è sempre quello del creatore.
+  const by = share.role === 'owner' ? getProfile().name : share.by
+  want.set('t', JSON.stringify({ trip: { ...trip, coverImage: undefined }, by } satisfies TripCard))
+  // Le tappe ricreate qui per una foto arrivata sola non sono di nessuno.
+  const fill = new Set(share.fill ?? [])
+  for (const st of stops) if (!fill.has(st.id)) want.set(`s/${st.id}`, JSON.stringify(st))
+  for (const r of routes) want.set(`r/${r.id}`, JSON.stringify(r))
+  for (const p of photos) if (sent[p.id] === p.thumb.size) want.set(`f/${p.id}`, JSON.stringify({ ...p, thumb: undefined, size: p.thumb.size }))
+  if (share.role === 'member' && share.mid) want.set(`m/${share.mid}`, JSON.stringify({ name: getProfile().name }))
+  return want
+}
+
 /** Un solo giro alla volta per viaggio; una richiesta arrivata a metà ne fa partire un altro alla fine. */
 const running = new Map<string, Promise<void>>()
 const again = new Set<string>()
@@ -314,13 +353,32 @@ export function pushShare(tripId: string): Promise<void> {
 }
 
 async function pushOnce(tripId: string): Promise<void> {
-  const share = await db.shares.get(tripId)
-  if (share?.role !== 'owner') return
+  let share = await db.shares.get(tripId)
+  if (share?.role !== 'owner' && share?.role !== 'member') return
   // Link chiuso sul server: non passa più niente, si aspetta «Smetti di
   // condividere». Senza questo un giro senza novità cancellava l'errore.
-  if (isClosed(share)) return
+  if (isClosed(share) || share.ended) return
+  // Viaggio insieme: prima le novità degli altri (vedi `catchUp`).
+  const together = share.role === 'member' || !!share.team
+  if (together && share.v) {
+    try {
+      if (!(await catchUp(share))) return
+    } catch (e) {
+      const error = e instanceof Error ? e.message : String(e)
+      if (error !== share.error) await saveShare(tripId, share.id, { error })
+      retryLater(tripId, e)
+      return
+    }
+    const now = await db.shares.get(tripId)
+    if (now?.id !== share.id) return
+    share = now
+  }
+  const me = share
   const trip = await db.trips.get(tripId)
   if (!trip) return
+  // Un partecipante base manda solo le cose sue (o nuove) e il suo nome.
+  const base = share.role === 'member' && share.ruolo !== 'modifica'
+  const mineOrNew = (k: string) => !cards[k] || cards[k].length === 3
   // Solo sulla condivisione di questo giro (vedi `saveShare`).
   const save = (patch: Partial<Share>) => saveShare(tripId, share.id, patch)
   const sent = { ...(share.sent ?? {}) }
@@ -329,6 +387,9 @@ async function pushOnce(tripId: string): Promise<void> {
   let changed = false
   let note = share.note
   let busy = false
+  // Numero dell'ultima scheda vista: se il server dà ai miei invii i numeri
+  // subito dopo, nessun altro ha scritto nel frattempo e non servono riletture.
+  let known = together ? share.seq : undefined
   // Il controllo dopo un ripristino (`recheck`, revisione D2) non serve più:
   // un import non riprende mai una condivisione di chi viaggia (backup.ts).
   try {
@@ -338,12 +399,12 @@ async function pushOnce(tripId: string): Promise<void> {
 
     // Foto nuove per l'avviso a chi segue (non alla prima condivisione). Si
     // segnano PRIMA di caricarle: se il caricamento si interrompe, l'avviso resta.
-    const fresh = share.v ? photos.filter((p) => !(p.id in sent)).map((p) => p.id) : []
+    const fresh = share.role === 'owner' && share.v ? photos.filter((p) => !(p.id in sent)).map((p) => p.id) : []
     if (fresh.length) note = { ids: [...new Set([...(note?.ids ?? []), ...fresh])], since: note?.since ?? Date.now() }
 
     // Miniature (e copertina caricata a mano) nuove o cambiate.
-    const blobs = photos.map((p) => ({ id: p.id, blob: p.thumb }))
-    if (trip.coverImage && trip.coverImageId) blobs.push({ id: trip.coverImageId, blob: trip.coverImage })
+    const blobs = photos.filter((p) => !base || mineOrNew(`f/${p.id}`)).map((p) => ({ id: p.id, blob: p.thumb }))
+    if (trip.coverImage && trip.coverImageId && !base) blobs.push({ id: trip.coverImageId, blob: trip.coverImage })
     // ⚠️ Foto rifiutata perché troppo pesante (413): `sent` ne tiene il peso col
     // segno meno e non si riprova finché la miniatura non cambia. Rete di
     // sicurezza (2/11/2026): le miniature sono a 1080 px e restano ben sotto i
@@ -382,19 +443,20 @@ async function pushOnce(tripId: string): Promise<void> {
     // una foto che non è ancora sul server. Prima le tappe, poi le foto, e le
     // cose tolte per ultime: chi legge a metà invio trova sempre la tappa di
     // ogni foto.
-    const want = new Map<string, string>()
-    want.set('t', JSON.stringify({ trip: { ...trip, coverImage: undefined }, by: getProfile().name } satisfies TripCard))
-    for (const s of stops) want.set(`s/${s.id}`, JSON.stringify(s))
-    for (const r of routes) want.set(`r/${r.id}`, JSON.stringify(r))
-    for (const p of photos) if (sent[p.id] === p.thumb.size) want.set(`f/${p.id}`, JSON.stringify({ ...p, thumb: undefined, size: p.thumb.size }))
+    const want = wanted(share, trip, stops, routes, photos, sent)
+    // Cosa posso scrivere: un partecipante base le sue foto e tappe (o nuove)
+    // e il suo nome. Le tappe degli altri cambiate qui (per esempio una mia
+    // foto entrata in una loro tappa) le rimette a posto chi ha la modifica.
+    const mayWrite = (k: string) => !base || k === `m/${me.mid}` || ((k.startsWith('f/') || k.startsWith('s/')) && mineOrNew(k))
     const queue: { k: string; json: string | null; h: string }[] = []
     for (const [k, json] of want) {
+      if (!mayWrite(k)) continue
       const h = await sha256(json)
       if (cards[k]?.[0] !== h) queue.push({ k, json, h })
     }
     const rank = (k: string) => 'frst'.indexOf(k[0])
     const gone = Object.keys(cards)
-      .filter((k) => cards[k][0] && !want.has(k))
+      .filter((k) => cards[k][0] && !want.has(k) && k !== 't' && !k.startsWith('m/') && (!base || cards[k].length === 3))
       .sort((a, b) => rank(a) - rank(b))
     for (const k of gone) queue.push({ k, json: null, h: '' })
 
@@ -421,17 +483,35 @@ async function pushOnce(tripId: string): Promise<void> {
       try {
         const r = await call('POST', '/c', share, packCards(group.map((c) => ({ ...c, base: cards[c.k]?.[1] ?? 0 }))))
         const { s, q } = (await r!.json()) as { s: number; q: number[] }
-        group.forEach((c, j) => (cards[c.k] = [c.h, q[j]]))
+        group.forEach((c, j) => {
+          // Chi è entrato con un invito ricorda le schede create da lui: le può
+          // cambiare e togliere anche da partecipante base.
+          const mine = me.role === 'member' && (!cards[c.k] || cards[c.k].length === 3)
+          cards[c.k] = mine ? [c.h, q[j], 1] : [c.h, q[j]]
+        })
+        if (known !== undefined && q[0] === known + 1 && s === known + q.length) known = s
         v = `c${s}`
         changed = true
         i = end
-        if (!(await save({ cards }))) return
+        if (!(await save({ cards, ...(together ? { seq: known } : {}) }))) return
       } catch (e) {
+        // ⚠️ VIAGGIO INSIEME: qualcuno ha cambiato la stessa scheda prima di
+        // me. Si riscarica dal numero più vecchio che il server indica
+        // (`catchUp`, nel giro che riparte) e si riprova. La sua versione
+        // prende il posto della mia: vince chi arriva prima al server.
+        if (together && isStatus(e, 409) && (conflicts.get(tripId) ?? 0) < 3) {
+          conflicts.set(tripId, (conflicts.get(tripId) ?? 0) + 1)
+          const { c } = JSON.parse((e as ServerError).body) as { c: [string, number][] }
+          const from = Math.min(known ?? Infinity, ...c.map(([, n]) => n - 1))
+          await save({ sent, cards, seq: Math.max(0, from) })
+          again.add(tripId)
+          return
+        }
         // ⚠️ Il server ha un numero diverso da quello che conosco: per esempio
         // un invio arrivato al server, ma il telefono si è chiuso prima di
         // segnarlo. Con un solo viaggiatore (fase 2) le schede giuste sono le
         // mie: prendo i numeri del server e rimando.
-        if (!isStatus(e, 409) || ++tries > 3) throw e
+        if (together || !isStatus(e, 409) || ++tries > 3) throw e
         const { c } = JSON.parse((e as ServerError).body) as { c: [string, number][] }
         for (const [k, seq] of c) cards[k] = ['', seq]
       }
@@ -443,8 +523,9 @@ async function pushOnce(tripId: string): Promise<void> {
     // ⚠️ Le foto partono subito dopo l'import, quando i nomi dei luoghi non ci
     // sono ancora (Nominatim, una richiesta al secondo): l'avviso aspetta i nomi,
     // al massimo NOTE_WAIT_MS, poi parte comunque.
+    conflicts.delete(tripId)
     const ids = new Set(photos.map((p) => p.id))
-    if (note) {
+    if (note && share.role === 'owner') {
       note = { ...note, ids: note.ids.filter((id) => ids.has(id)) }
       const stopIds = new Set(photos.filter((p) => note!.ids.includes(p.id)).map((p) => p.stopId))
       const ours = stops.filter((s) => stopIds.has(s.id))
@@ -461,20 +542,23 @@ async function pushOnce(tripId: string): Promise<void> {
 
     // Miniature delle foto tolte dal viaggio: via anche dal server (dopo le
     // loro schede, già tolte qui sopra).
-    const keep = new Set(blobs.map((b) => b.id))
+    // (Tutte le foto del viaggio, non solo quelle mandate da qui: in un viaggio
+    // insieme le foto degli altri sono sul server anche se non le mando io.)
+    const keep = new Set([...photos.map((p) => p.id), ...(trip.coverImage && trip.coverImageId ? [trip.coverImageId] : [])])
     for (const id of Object.keys(sent)) {
       if (keep.has(id)) continue
-      await call('DELETE', `/p/${id}`, share)
+      // Una foto degli altri che un partecipante base non ha più: non tocca a lui.
+      if (!base || cards[`f/${id}`]?.length === 3) await call('DELETE', `/p/${id}`, share)
       delete sent[id]
       changed = true
     }
     // ⚠️ Si scrive solo se qualcosa è cambiato: la scrittura sveglia `watch`,
     // che rifà un giro; quel giro non trova novità e si ferma lì.
-    if (changed || v !== share.v || share.error) await save({ sent, cards, v, note, at: Date.now(), error: undefined })
+    if (changed || v !== share.v || share.error || known !== share.seq) await save({ sent, cards, v, note, at: Date.now(), error: undefined, ...(together ? { seq: known } : {}) })
     retryLater(tripId)
   } catch (e) {
-    const error = e instanceof Error ? e.message : String(e)
-    const closed = isStatus(e, 403)
+    const closed = isRefused(e)
+    const error = closed && share.role === 'member' ? MEMBER_OUT : e instanceof Error ? e.message : String(e)
     // ⚠️ Si scrive solo se qualcosa è cambiato davvero (revisione di robustezza
     // D1, 2/11/2026): ogni scrittura sveglia `watch`, che dopo 4 s rifaceva il
     // giro, all'infinito, ricaricando ogni volta le stesse foto.
@@ -491,6 +575,90 @@ async function pushOnce(tripId: string): Promise<void> {
  * modifiche al viaggio. Un permesso rifiutato o un viaggio troppo grande non
  * passano da soli: lì si aspetta l'utente.
  */
+/** Viaggio insieme: invii rifiutati di fila perché qualcuno aveva appena scritto (409). */
+const conflicts = new Map<string, number>()
+
+/**
+ * ⚠️ VIAGGIO INSIEME: LE NOVITÀ DEGLI ALTRI, PRIMA DI MANDARE (fase 3)
+ *
+ * Chi scrive in un viaggio insieme (chi è entrato con un invito, o il
+ * creatore dopo il primo invito) scarica le schede dopo `Share.seq`, salta le
+ * sue (numero già segnato in `cards`) e mette a posto le altre come chi segue
+ * (`applyCards`). Poi segna impronta e numero di ciò che è arrivato, così il
+ * giro che manda non lo rimanda indietro, e segna le miniature arrivate come
+ * già sul server (`sent`). La prima volta di chi entra è «tutto da capo»:
+ * ciò che non è nelle schede se ne va (era un viaggio seguito, per esempio).
+ * Una foto arrivata in una tappa ne cambia il riepilogo (inizio, fine,
+ * posizione): si rifà qui, e chi ha la modifica lo rimanda al server.
+ * Restituisce false se il viaggio non va più mandato (chiuso, o cambiato).
+ */
+async function catchUp(share: Share): Promise<boolean> {
+  const tripId = share.tripId
+  const save = (patch: Partial<Share>) => saveShare(tripId, share.id, patch)
+  const after = share.seq ?? 0
+  const got = (after === 0 ? prefetched.get(tripId) : undefined) ?? (await fetchCards(share, after))
+  if (!got) {
+    // Il creatore ha chiuso il viaggio: resta quello che c'è sul telefono.
+    if (share.role === 'member') await save({ ended: share.ended ?? Date.now(), error: ENDED })
+    return share.role === 'owner'
+  }
+  const cards = { ...(share.cards ?? {}) }
+  const full = share.role === 'member' && !after
+  const theirs = full ? got.list : got.list.filter((c) => !(cards[c.k] && cards[c.k][1] >= c.seq))
+  const team = { ...(share.team ?? {}) }
+  for (const c of theirs) {
+    if (!c.k.startsWith('m/')) continue
+    const n = (c.value as { name?: unknown } | null)?.name
+    if (typeof n === 'string') team[c.k.slice(2)] = n
+    else delete team[c.k.slice(2)]
+    cards[c.k] = ['', c.seq]
+  }
+  if (!full && !theirs.some((c) => !c.k.startsWith('m/'))) {
+    if (got.top !== after || theirs.length) await save({ seq: got.top, cards, team })
+    return true
+  }
+  // Tappe toccate da foto che arrivano o se ne vanno: il loro riepilogo cambia.
+  const removed = theirs.filter((c) => c.k.startsWith('f/') && c.value === null).map((c) => c.k.slice(2))
+  const touched = new Set((await db.photos.bulkGet(removed)).flatMap((p) => (p?.tripId === tripId ? [p.stopId] : [])))
+  for (const c of theirs) if (c.k.startsWith('f/') && c.value && typeof c.value === 'object') touched.add((c.value as PhotoMeta).stopId)
+  await applyCards(share, save, { list: theirs, top: got.top }, full)
+  for (const id of touched) {
+    const stop = await db.stops.get(id)
+    const list = await db.photos.where('stopId').equals(id).toArray()
+    if (stop?.tripId !== tripId || !list.length) continue
+    const sum = stopSummary(list)
+    if ((Object.keys(sum) as (keyof typeof sum)[]).some((k) => stop[k] !== sum[k])) await db.stops.update(id, sum)
+  }
+  const now = await db.shares.get(tripId)
+  const trip = await db.trips.get(tripId)
+  if (now?.id !== share.id || !trip) return false
+  const sent = { ...(now.sent ?? {}) }
+  const photos = await db.photos.where('tripId').equals(tripId).toArray()
+  const have = new Map(photos.map((p) => [p.id, p]))
+  for (const c of theirs) {
+    if (!c.k.startsWith('f/')) continue
+    const id = c.k.slice(2)
+    const value = c.value as PhotoMeta | null
+    if (!value) delete sent[id]
+    else if (have.get(id)?.thumb.size === value.size) sent[id] = value.size
+  }
+  // La copertina arrivata dal server è già lassù.
+  if (theirs.some((c) => c.k === 't') && trip.coverImageId && trip.coverImage) sent[trip.coverImageId] = trip.coverImage.size
+  const stops = await db.stops.where('tripId').equals(tripId).toArray()
+  const routes = await db.routes.where('tripId').equals(tripId).toArray()
+  const want = wanted(now, trip, stops, routes, photos, sent)
+  for (const c of theirs) {
+    if (c.k.startsWith('m/')) continue
+    const json = c.value === null ? undefined : want.get(c.k)
+    // Non ancora qui (miniatura mancante): il prossimo giro la riprova.
+    if (c.value !== null && json === undefined) continue
+    const h = json === undefined ? '' : await sha256(json)
+    cards[c.k] = cards[c.k]?.length === 3 ? [h, c.seq, 1] : [h, c.seq]
+  }
+  await save({ cards, sent, team })
+  return true
+}
+
 const RETRY_MIN = [1, 5, 15, 30]
 const retries = new Map<string, { n: number; timer: ReturnType<typeof setTimeout> }>()
 function retryLater(tripId: string, error?: unknown): void {
@@ -534,10 +702,131 @@ export function followLink(share: Share): string {
 
 // --- Chi segue ---------------------------------------------------------------
 
-/** Trova id e chiave in un link o in un codice incollato. */
-export function parseFollowCode(text: string): { id: string; key: string } | undefined {
-  const m = /([A-Za-z0-9_-]{22})\.([A-Za-z0-9_-]{43})/.exec(text)
-  return m ? { id: m[1], key: m[2] } : undefined
+/** Trova id e chiave in un link o in un codice incollato, e il segreto se è un invito. */
+export function parseFollowCode(text: string): { id: string; key: string; invite?: string } | undefined {
+  const m = /([A-Za-z0-9_-]{22})\.([A-Za-z0-9_-]{43})(?:\.([A-Za-z0-9_-]{43}))?/.exec(text)
+  return m ? { id: m[1], key: m[2], ...(m[3] ? { invite: m[3] } : {}) } : undefined
+}
+
+// --- Viaggi insieme ----------------------------------------------------------
+
+/** Quanto vale un invito non usato (INVITE_MS in worker.js). */
+const INVITE_MS = 7 * 86_400_000
+/** Persone al massimo in un viaggio, creatore compreso (MAX_TEAM in worker.js). */
+export const MAX_TEAM = 10
+const FULL = 'Nel viaggio ci sono già 10 persone.'
+const BAD_INVITE = 'Questo invito non vale più. Chiedine uno nuovo a chi ti ha invitato.'
+
+async function hexSha(text: string): Promise<string> {
+  const d = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text)))
+  return [...d].map((b) => b.toString(16).padStart(2, '0')).join('')
+}
+const asJson = (x: unknown) => new TextEncoder().encode(JSON.stringify(x))
+
+/** Posso invitare? Il creatore e chi ha la modifica, in un viaggio già sul server. */
+export function canInvite(share: Share | undefined): boolean {
+  return !!share?.v && !isClosed(share) && !share.ended && (share.role === 'owner' || (share.role === 'member' && share.ruolo === 'modifica'))
+}
+
+/**
+ * Un invito per UNA persona: un segreto nuovo, di cui il server tiene solo
+ * l'impronta. Vale una volta sola e scade dopo 7 giorni se nessuno lo usa.
+ * Restituisce il link da mandare.
+ */
+export async function invite(tripId: string): Promise<string> {
+  const share = await db.shares.get(tripId)
+  if (!share || !canInvite(share)) throw new Error('Il viaggio non è ancora condiviso.')
+  const secret = randomB64url(32)
+  const d = await hexSha(secret)
+  try {
+    await call('POST', '/inviti', share, asJson({ d }))
+  } catch (e) {
+    if (isStatus(e, 409)) throw new Error(FULL)
+    throw e
+  }
+  const now = Date.now()
+  const invites = Object.fromEntries(Object.entries(share.invites ?? {}).filter(([, t]) => t > now))
+  // Da qui il creatore scarica anche le novità degli altri (`catchUp`).
+  await db.shares.update(tripId, { team: share.team ?? {}, invites: { ...invites, [d]: now + INVITE_MS } })
+  return `${followLink(share)}.${secret}`
+}
+
+/** Annulla gli inviti fatti da questo telefono e non ancora usati. */
+export async function cancelInvites(tripId: string): Promise<void> {
+  const share = await db.shares.get(tripId)
+  if (!share) return
+  for (const d of Object.keys(share.invites ?? {})) await call('DELETE', `/inviti/${d}`, share)
+  await db.shares.update(tripId, { invites: undefined })
+}
+
+export interface TeamInfo {
+  /** Chi c'è: nome (o undefined se non l'ha ancora mandato), ruolo, sono io. */
+  people: { mid: string; name?: string; ruolo: 'creatore' | 'base' | 'modifica'; me: boolean }[]
+  /** Inviti in attesa, di chiunque. */
+  pending: number
+}
+
+/** Chi c'è nel viaggio, dal server. Aggiorna anche il mio ruolo. */
+export async function teamInfo(tripId: string): Promise<TeamInfo | undefined> {
+  const share = await db.shares.get(tripId)
+  if (!share?.v || (share.role !== 'owner' && share.role !== 'member')) return undefined
+  const r = await call('GET', '/membri', share)
+  if (!r) return undefined
+  const got = (await r.json()) as { io: string; m: [string, 'base' | 'modifica', number, number][]; i: [string, number][] }
+  const mine = got.m.find((x) => x[0] === got.io)
+  if (share.role === 'member' && mine && mine[1] !== share.ruolo) await db.shares.update(tripId, { ruolo: mine[1] })
+  const pending = new Set(got.i.map((x) => x[0]))
+  const invites = Object.fromEntries(Object.entries(share.invites ?? {}).filter(([d]) => pending.has(d)))
+  if (Object.keys(invites).length !== Object.keys(share.invites ?? {}).length) await db.shares.update(tripId, { invites: Object.keys(invites).length ? invites : undefined })
+  const creator = share.role === 'owner' ? getProfile().name : share.by
+  return {
+    people: [
+      { mid: 'c', name: creator, ruolo: 'creatore', me: got.io === 'c' },
+      ...got.m.map(([mid, ruolo]) => ({ mid, name: mid === got.io ? getProfile().name : share.team?.[mid], ruolo, me: mid === got.io })),
+    ],
+    pending: got.i.length,
+  }
+}
+
+/**
+ * Entrare in un viaggio con un invito. Serve il nome del viaggiatore (lo
+ * vedono gli altri). Un viaggio che seguivo diventa un viaggio insieme: le
+ * foto già scaricate restano. Restituisce l'id del viaggio.
+ */
+export async function join(code: { id: string; key: string; invite?: string }): Promise<string> {
+  if (!code.invite) throw new Error(BAD_INVITE)
+  const probe: Share = { tripId: '', role: 'follow', id: code.id, key: code.key }
+  const got = await fetchCards(probe, 0)
+  if (!got) throw new Error('Viaggio non trovato: forse non è più condiviso.')
+  const tripId = (got.list.find((c) => c.k === 't')?.value as TripCard | null | undefined)?.trip?.id
+  if (typeof tripId !== 'string' || !tripId) throw new Error('Viaggio non trovato: forse non è più condiviso.')
+  const existing = await db.shares.get(tripId)
+  if (existing?.role === 'owner') throw new Error('Questo viaggio è tuo.')
+  if (existing?.role === 'member' && existing.id === code.id) throw new Error('Sei già in questo viaggio.')
+  if (existing?.role === 'member') throw new Error('Questo viaggio è già sul telefono, quindi non si può seguire.')
+  if (!existing && (await db.trips.get(tripId))) throw new Error('Questo viaggio è già sul telefono, quindi non si può seguire.')
+  const me: Share = { tripId, role: 'member', id: code.id, key: code.key, token: randomB64url(32), ruolo: 'base', seq: 0, team: {} }
+  let mid: string
+  try {
+    const r = await call('POST', '/entra', me, asJson({ i: code.invite }))
+    mid = ((await r!.json()) as { mid: string }).mid
+  } catch (e) {
+    if (isStatus(e, 404)) throw new Error(BAD_INVITE)
+    if (isStatus(e, 409)) throw new Error('Sei già in questo viaggio.')
+    throw e
+  }
+  // Le notifiche di chi seguiva: per ora niente notifiche fra chi viaggia (fase 5).
+  if (existing?.notify) await call('DELETE', `/sub/${existing.notify.sub}`, existing).catch(() => {})
+  await db.shares.put({ ...me, mid, v: `c${got.top}`, by: existing?.by })
+  prefetched.set(tripId, got)
+  try {
+    await pushShare(tripId)
+  } finally {
+    prefetched.delete(tripId)
+  }
+  const share = await db.shares.get(tripId)
+  if (share?.error) throw new Error(share.error)
+  return tripId
 }
 
 /** Inizia a seguire un viaggio; restituisce il suo id. */
@@ -901,13 +1190,25 @@ export async function currentPushSub(): Promise<string | undefined> {
  */
 export async function leaveShare(tripId: string): Promise<void> {
   const share = await db.shares.get(tripId)
-  if (!share || (share.role !== 'owner' && !share.notify)) return
+  if (!share || (share.role === 'follow' && !share.notify)) return
   try {
     if (share.role === 'owner') await stopSharing(tripId)
+    else if (share.role === 'member') await leaveTrip(share)
     else await setNotify(tripId, null)
   } catch {
     // Il viaggio sta per sparire dal telefono, e con lui il permesso.
     queueLeave(share)
+  }
+}
+
+/** Chi è entrato con un invito esce: le sue foto restano agli altri. */
+async function leaveTrip(share: Share): Promise<void> {
+  if (share.ended) return
+  try {
+    await call('POST', '/esci', share)
+  } catch (e) {
+    // Già fuori, o viaggio chiuso: non c'è niente da togliere.
+    if (!isStatus(e, 403)) throw e
   }
 }
 
@@ -939,12 +1240,13 @@ function saveLeaveQueue(list: Share[]): void {
   }
 }
 function queueLeave(share: Share): void {
-  saveLeaveQueue([...leaveQueue().filter((s) => s.id !== share.id), { tripId: share.tripId, role: share.role, id: share.id, key: share.key, token: share.token, notify: share.notify }])
+  saveLeaveQueue([...leaveQueue().filter((s) => s.id !== share.id), { tripId: share.tripId, role: share.role, id: share.id, key: share.key, token: share.token, notify: share.role === 'follow' ? share.notify : undefined }])
 }
 async function retryLeaves(): Promise<void> {
   for (const s of leaveQueue()) {
     try {
       if (s.role === 'owner') await call('DELETE', '', s)
+      else if (s.role === 'member') await call('POST', '/esci', s)
       else if (s.notify) await call('DELETE', `/sub/${s.notify.sub}`, s)
     } catch (e) {
       // Già revocato (403): non c'è più niente da togliere. Altrimenti si riprova.
@@ -974,13 +1276,13 @@ async function stillHere(): Promise<void> {
   }
   if (Date.now() - last < ALIVE_EVERY_MS) return
   let ok = true
-  for (const s of await db.shares.where('role').equals('owner').toArray()) {
+  for (const s of await db.shares.where('role').anyOf('owner', 'member').toArray()) {
     // Prima condivisione non ancora finita: il server non conosce l'id.
-    if (!s.v) continue
+    if (!s.v || s.ended) continue
     try {
       await call('POST', '/vivo', s)
     } catch (e) {
-      if (isStatus(e, 403)) await db.shares.update(s.tripId, { error: LINK_CLOSED, closed: true })
+      if (isStatus(e, 403)) await db.shares.update(s.tripId, { error: s.role === 'member' ? MEMBER_OUT : LINK_CLOSED, closed: true })
       else ok = false
     }
   }
@@ -999,11 +1301,16 @@ const PUSH_DELAY_MS = 4000
 
 /** Carica le novità di tutti i viaggi condivisi (anche dopo un cambio di nome del viaggiatore). */
 export async function pushAll(): Promise<void> {
-  for (const s of await db.shares.where('role').equals('owner').toArray()) await pushShare(s.tripId)
+  for (const s of await db.shares.where('role').anyOf('owner', 'member').toArray()) await pushShare(s.tripId)
 }
 
+/** Chi segue scarica; in un viaggio insieme chi scrive scarica e poi manda (`catchUp`). */
 export async function pullAll(): Promise<void> {
-  for (const s of await db.shares.where('role').equals('follow').toArray()) if (!s.ended) await pullShare(s.tripId)
+  for (const s of await db.shares.where('role').anyOf('follow', 'member', 'owner').toArray()) {
+    if (s.ended) continue
+    if (s.role === 'follow') await pullShare(s.tripId)
+    else if (s.role === 'member' || s.team) await pushShare(s.tripId)
+  }
 }
 
 let started = false
@@ -1025,7 +1332,7 @@ export function startSync(): void {
   let timer: ReturnType<typeof setTimeout> | undefined
   let pending = new Set<string>()
   liveQuery(async () => {
-    const owners = await db.shares.where('role').equals('owner').toArray()
+    const owners = await db.shares.where('role').anyOf('owner', 'member').toArray()
     for (const s of owners) {
       await db.trips.get(s.tripId)
       await db.stops.where('tripId').equals(s.tripId).toArray()

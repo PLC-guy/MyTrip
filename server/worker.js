@@ -138,6 +138,15 @@ const MAX_CARDS = 20_000
 const CARD_KEY = /^(t|[a-z]\/[A-Za-z0-9|_.:-]{1,100})$/
 /** «Nessun controllo di revisione» in un invio di schede. */
 const NO_BASE = 0xffffffff
+/**
+ * Viaggi insieme (fase 3): persone al massimo in un viaggio, creatore
+ * compreso (inviti in attesa compresi), e durata di un invito non usato.
+ * Il creatore è il permesso di scrittura di sempre: nei conti è il membro «c».
+ */
+const MAX_TEAM = 10
+const INVITE_MS = 7 * 86_400_000
+const CREATOR = 'c'
+const HEX64 = /^[0-9a-f]{64}$/
 
 /** Errore con il suo codice HTTP, da mostrare senza dettagli interni. */
 class Refused extends Error {
@@ -204,12 +213,31 @@ export default {
       }
       if ((m = new RegExp(`^/s/${ID}/sub$`).exec(path)) && req.method === 'POST') return answer(await tripOf(env, m[1]).subscribe(m[1], await validSub(await req.json())))
       if ((m = new RegExp(`^/s/${ID}/sub/([A-Za-z0-9_-]{43})$`).exec(path)) && req.method === 'DELETE') return answer(await tripOf(env, m[1]).unsubscribe(m[1], m[2]))
-      // «Ci sono ancora» del telefono che condivide (vedi SCADENZA più sotto).
+      // «Ci sono ancora» di chi viaggia, creatore o partecipante (vedi SCADENZA
+      // più sotto): basta che uno si faccia vivo e il viaggio resta aperto.
       if ((m = new RegExp(`^/s/${ID}/vivo$`).exec(path)) && req.method === 'POST') {
-        if (!(await tripOf(env, m[1]).allowed(m[1], bearer(req)))) return reply('non autorizzato', 403)
+        if (!(await tripOf(env, m[1]).seen(m[1], bearer(req)))) return reply('non autorizzato', 403)
         await counter(env).shareSeen(m[1])
         return reply('ok')
       }
+      // VIAGGI INSIEME (fase 3): inviti, entrare, uscire, chi c'è. Vedi `invite`.
+      if ((m = new RegExp(`^/s/${ID}/inviti$`).exec(path)) && req.method === 'POST') {
+        const { d } = await req.json().catch(() => ({}))
+        if (typeof d !== 'string' || !HEX64.test(d)) return reply('invito non valido', 400)
+        return answer(await tripOf(env, m[1]).invite(m[1], bearer(req), d))
+      }
+      if ((m = new RegExp(`^/s/${ID}/inviti/([0-9a-f]{64})$`).exec(path)) && req.method === 'DELETE') return answer(await tripOf(env, m[1]).uninvite(m[1], bearer(req), m[2]))
+      if ((m = new RegExp(`^/s/${ID}/membri$`).exec(path)) && req.method === 'GET') {
+        const [code, text] = await tripOf(env, m[1]).team(m[1], bearer(req))
+        return reply(text ?? TEXTS[code], code, code === 200 ? { 'Content-Type': 'application/json' } : {})
+      }
+      if ((m = new RegExp(`^/s/${ID}/entra$`).exec(path)) && req.method === 'POST') {
+        const { i } = await req.json().catch(() => ({}))
+        if (typeof i !== 'string' || i.length !== 43) return reply('invito non valido', 400)
+        const [code, text] = await tripOf(env, m[1]).join(m[1], bearer(req), i)
+        return reply(text ?? TEXTS[code], code, code === 200 ? { 'Content-Type': 'application/json' } : {})
+      }
+      if ((m = new RegExp(`^/s/${ID}/esci$`).exec(path)) && req.method === 'POST') return answer(await tripOf(env, m[1]).leave(m[1], bearer(req)))
       if ((m = new RegExp(`^/s/${ID}/n$`).exec(path)) && req.method === 'POST') {
         const { c } = await req.json()
         if (typeof c !== 'string' || c.length > 600) return reply('messaggio non valido', 400)
@@ -232,7 +260,7 @@ export default {
         let done = await trip.writeCards(m[1], body, bearer(req), false)
         if (done[0] === TO_CREATE) done = (await tooMany(env.RL, `nuovo:${ip}`)) ? [429] : await trip.writeCards(m[1], body, bearer(req), true)
         if (done[0] === 200) ctx.waitUntil(counter(env).shareSeen(m[1]).catch(() => {}))
-        return reply(done[1] ?? TEXTS[done[0]] ?? 'errore', done[0], done[0] === 200 || done[0] === 409 ? { 'Content-Type': 'application/json' } : {})
+        return reply(done[1] ?? TEXTS[done[0]] ?? 'errore', done[0], done[1] && done[0] !== 413 ? { 'Content-Type': 'application/json' } : {})
       }
 
       const match = new RegExp(`^/s/${ID}(?:/(m|v|p/([A-Za-z0-9-]{1,64})))?$`).exec(path)
@@ -459,8 +487,11 @@ export class Viaggio extends DurableObject {
       // Le prime foto partono 4 alla volta: può essere nato nel frattempo (D5).
       if (!this.state()) this.create(id, 'nuovo', h)
     }
-    if (!this.s || this.s.chiuso || this.s.permesso !== h) return [403]
+    const io = this.s && !this.s.chiuso ? this.whoHere(h) : null
+    if (!io) return [403]
     if (nome === 'm') {
+      // L'indice di prima: solo il creatore (le app di prima).
+      if (io.mid !== CREATOR) return [403]
       this.store('m', dati)
       this.set('versione', versione)
       return [200]
@@ -469,8 +500,11 @@ export class Viaggio extends DurableObject {
     const prima = this.weight(nome)
     const vecchia = this.inKV(nome)
     const nuova = !prima.n && !vecchia
+    // Un partecipante base cambia solo le miniature che ha messo lui.
+    if (io.ruolo === 'base' && !nuova && this.authorOf(nome) !== io.mid) return [403]
     if ((nuova && c.n >= MAX_PHOTOS) || c.b - prima.b + dati.byteLength > MAX_BYTES) return [413]
     this.store(nome, dati)
+    if (nuova && io.mid !== CREATOR) this.sql.exec('INSERT INTO autori VALUES (?, ?) ON CONFLICT(nome) DO NOTHING', nome, io.mid)
     if (vecchia) this.sql.exec('DELETE FROM in_kv WHERE nome = ?', nome)
     if (nuova) c.n++
     c.b += dati.byteLength - prima.b
@@ -559,7 +593,8 @@ export class Viaggio extends DurableObject {
       if (!(await counter(this.env).born(id))) return [429]
       if (!this.state()) this.create(id, 'nuovo', h)
     }
-    if (!this.s || this.s.chiuso || this.s.permesso !== h) return [403]
+    const io = this.s && !this.s.chiuso ? this.whoHere(h) : null
+    if (!io) return [403]
     // Da qui niente attese: il gruppo entra tutto insieme.
     this.cardsTable()
     const now = new Map()
@@ -567,6 +602,18 @@ export class Viaggio extends DurableObject {
       if (now.has(c.k)) continue
       now.set(c.k, this.sql.exec('SELECT seq, LENGTH(dati) AS b FROM schede WHERE k = ?', c.k).toArray()[0] ?? null)
     }
+    // PERMESSI PER SCHEDA (fase 3). Il nome (`m/<membro>`) lo scrive solo il
+    // suo membro. Un partecipante base scrive solo foto e tappe: nuove, o
+    // messe da lui. Il resto (viaggio, percorsi, schede degli altri) solo il
+    // creatore e chi ha la modifica. Il contenuto è cifrato: il server
+    // controlla nomi e autori, l'app il resto.
+    const refused = list.filter((c) => {
+      if (c.k.startsWith('m/')) return c.k !== `m/${io.mid}`
+      if (io.ruolo !== 'base') return false
+      if (!c.k.startsWith('f/') && !c.k.startsWith('s/')) return true
+      return !!now.get(c.k) && this.authorOf(`c/${c.k}`) !== io.mid
+    })
+    if (refused.length) return [403, JSON.stringify({ k: refused.map((c) => c.k) })]
     const conflicts = list.filter((c) => c.base !== NO_BASE && (now.get(c.k)?.seq ?? 0) !== c.base)
     if (conflicts.length) return [409, JSON.stringify({ c: conflicts.map((c) => [c.k, now.get(c.k)?.seq ?? 0]) })]
     const k = this.cardsTally()
@@ -590,6 +637,8 @@ export class Viaggio extends DurableObject {
     for (const c of list) {
       seq++
       this.sql.exec('INSERT INTO schede VALUES (?, ?, ?) ON CONFLICT(k) DO UPDATE SET seq = excluded.seq, dati = excluded.dati', c.k, seq, c.data ?? null)
+      // Chi la crea ne resta l'autore (anche se poi la cambia chi ha la modifica).
+      if (io.mid !== CREATOR) this.sql.exec('INSERT INTO autori VALUES (?, ?) ON CONFLICT(nome) DO NOTHING', `c/${c.k}`, io.mid)
       q.push(seq)
     }
     this.set('seq', seq)
@@ -598,8 +647,126 @@ export class Viaggio extends DurableObject {
     return [200, JSON.stringify({ s: seq, q })]
   }
 
+  // --- Viaggi insieme (fase 3) -------------------------------------------------
+  //
+  // Il creatore è chi ha creato la condivisione (il permesso di scrittura di
+  // sempre, `stato.permesso`). Gli altri entrano con un invito personale:
+  // il creatore (o chi ha la modifica) sceglie un segreto, ne manda qui solo
+  // l'impronta (`inviti`) e lo mette nel link insieme alla chiave del
+  // viaggio. Chi riceve il link sceglie il SUO permesso di scrittura e lo
+  // presenta col segreto (`entra`): l'invito si consuma, il permesso diventa
+  // un membro (`membri`, solo l'impronta). Ognuno ha il suo permesso:
+  // escludere uno non cambia niente agli altri. I nomi delle persone non
+  // stanno qui: sono nelle schede `m/<membro>`, cifrate.
+  //   membri  mid (8 caratteri), h impronta del permesso, ruolo (base o
+  //           modifica), entrato, visto
+  //   inviti  d impronta del segreto, da (chi l'ha fatto), scade
+  //   autori  nome (`p/…` o `c/<scheda>`) → chi l'ha creato, se non è il
+  //           creatore: un partecipante base cambia solo le sue cose
+
+  teamTables() {
+    if (!this.tt) {
+      this.sql.exec('CREATE TABLE IF NOT EXISTS membri (mid TEXT PRIMARY KEY, h TEXT UNIQUE, ruolo TEXT, entrato INTEGER, visto INTEGER)')
+      this.sql.exec('CREATE TABLE IF NOT EXISTS inviti (d TEXT PRIMARY KEY, da TEXT, scade INTEGER)')
+      this.sql.exec('CREATE TABLE IF NOT EXISTS autori (nome TEXT PRIMARY KEY, mid TEXT)')
+      this.tt = true
+    }
+  }
+
+  /** Chi è questo permesso, in un viaggio aperto: `{ mid, ruolo }` o null. Senza attese. */
+  whoHere(h) {
+    if (!h || !this.s || this.s.chiuso) return null
+    this.teamTables()
+    if (this.s.permesso === h) return { mid: CREATOR, ruolo: 'creatore' }
+    return this.sql.exec('SELECT mid, ruolo FROM membri WHERE h = ?', h).toArray()[0] ?? null
+  }
+
+  async who(id, token) {
+    const h = await digestOf(token)
+    if (!h || (await this.status(id)) !== 'aperto') return null
+    return this.whoHere(h)
+  }
+
+  authorOf(nome) {
+    this.teamTables()
+    return this.sql.exec('SELECT mid FROM autori WHERE nome = ?', nome).toArray()[0]?.mid ?? CREATOR
+  }
+
+  /** Persone nel viaggio più inviti ancora validi (gli scaduti si tolgono qui). */
+  headcount() {
+    this.sql.exec('DELETE FROM inviti WHERE scade < ?', Date.now())
+    return 1 + this.sql.exec('SELECT COUNT(*) AS n FROM membri').one().n + this.sql.exec('SELECT COUNT(*) AS n FROM inviti').one().n
+  }
+
+  /** «Ci sono ancora»: true se il permesso è di qualcuno del viaggio. */
+  async seen(id, token) {
+    const io = await this.who(id, token)
+    if (!io) return false
+    if (io.mid !== CREATOR) this.sql.exec('UPDATE membri SET visto = ? WHERE mid = ?', Date.now(), io.mid)
+    return true
+  }
+
+  /** Nuovo invito: `d` = impronta del segreto che sta nel link. */
+  async invite(id, token, d) {
+    const io = await this.who(id, token)
+    if (!io || io.ruolo === 'base') return [403]
+    if (this.headcount() >= MAX_TEAM) return [409, 'pieno']
+    this.sql.exec('INSERT INTO inviti VALUES (?, ?, ?) ON CONFLICT(d) DO NOTHING', d, io.mid, Date.now() + INVITE_MS)
+    return [200]
+  }
+
+  async uninvite(id, token, d) {
+    const io = await this.who(id, token)
+    if (!io || io.ruolo === 'base') return [403]
+    this.sql.exec('DELETE FROM inviti WHERE d = ?', d)
+    return [200]
+  }
+
+  /** Chi c'è e gli inviti in attesa, per chi è nel viaggio. */
+  async team(id, token) {
+    const io = await this.who(id, token)
+    if (!io) return [403]
+    this.headcount()
+    return [
+      200,
+      JSON.stringify({
+        io: io.mid,
+        m: this.sql.exec('SELECT mid, ruolo, entrato, visto FROM membri ORDER BY entrato').toArray().map((r) => [r.mid, r.ruolo, r.entrato, r.visto]),
+        i: this.sql.exec('SELECT d, scade FROM inviti ORDER BY scade').toArray().map((r) => [r.d, r.scade]),
+      }),
+    ]
+  }
+
+  /**
+   * Entrare: `token` = il permesso scelto da chi entra, `secret` = il
+   * segreto dell'invito. L'invito vale una volta sola.
+   */
+  async join(id, token, secret) {
+    const h = await digestOf(token)
+    const d = await digestOf(secret)
+    if (!h || !d || (await this.status(id)) !== 'aperto') return [404]
+    if (this.whoHere(h)) return [409, 'dentro']
+    this.headcount()
+    if (!this.sql.exec('SELECT 1 FROM inviti WHERE d = ?', d).toArray().length) return [404]
+    const mid = b64u(crypto.getRandomValues(new Uint8Array(6)))
+    this.sql.exec('DELETE FROM inviti WHERE d = ?', d)
+    this.sql.exec("INSERT INTO membri VALUES (?, ?, 'base', ?, ?)", mid, h, Date.now(), Date.now())
+    return [200, JSON.stringify({ mid })]
+  }
+
+  /** Un partecipante esce da solo. Le sue foto restano (scelta dell'utente). Il creatore no. */
+  async leave(id, token) {
+    const io = await this.who(id, token)
+    if (!io || io.mid === CREATOR) return [403]
+    this.sql.exec('DELETE FROM membri WHERE mid = ?', io.mid)
+    return [200]
+  }
+
   async remove(id, nome, token) {
-    if (!(await this.allowed(id, token))) return [403]
+    const io = await this.who(id, token)
+    if (!io || (nome === 'm' && io.mid !== CREATOR)) return [403]
+    if (io.ruolo === 'base' && this.authorOf(nome) !== io.mid) return [403]
+    if (io.mid !== CREATOR) this.sql.exec('DELETE FROM autori WHERE nome = ?', nome)
     const prima = this.weight(nome)
     const vecchia = this.inKV(nome)
     this.sql.exec('DELETE FROM pezzi WHERE nome = ?', nome)
@@ -634,8 +801,12 @@ export class Viaggio extends DurableObject {
       this.sql.exec('DELETE FROM in_kv')
       this.sql.exec('DELETE FROM iscritti')
       this.sql.exec('DROP TABLE IF EXISTS schede')
+      this.sql.exec('DROP TABLE IF EXISTS membri')
+      this.sql.exec('DROP TABLE IF EXISTS inviti')
+      this.sql.exec('DROP TABLE IF EXISTS autori')
       this.kt = false
       this.kc = undefined
+      this.tt = false
       this.set('versione', null)
       this.set('chiuso', Date.now())
       this.c = undefined

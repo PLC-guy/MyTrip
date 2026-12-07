@@ -1,9 +1,9 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useLiveQuery } from 'dexie-react-hooks'
 import { db, type Trip } from './db'
 import { fmtStamp } from './format'
 import Sheet from './Sheet'
-import { followLink, startSharing, stopSharing, useSyncStatus } from './sync'
+import { cancelInvites, canInvite, followLink, invite, MAX_TEAM, startSharing, stopSharing, teamInfo, useSyncStatus, type TeamInfo } from './sync'
 import { QrCode } from './Qr'
 
 /**
@@ -68,6 +68,16 @@ export default function ShareSheet({ trip, onClose, leaving, swap }: { trip: Tri
   // Prima condivisione in corso: la riga c'è già, ma il viaggio non è ancora tutto sul server.
   const ready = share?.role === 'owner' && share.v
 
+  // Entrato con un invito: solo chi c'è (e gli inviti, se ha la modifica).
+  if (share?.role === 'member')
+    return (
+      <Sheet onClose={onClose} leaving={leaving} swap={swap}>
+        <h2>Viaggio insieme</h2>
+        {share.error && <div className="note-box warm" style={{ marginTop: 10 }}>⚠️ {share.error}</div>}
+        <Team trip={trip} />
+      </Sheet>
+    )
+
   return (
     <Sheet onClose={onClose} leaving={leaving} swap={swap} locked={working}>
       <h2>Condividi in diretta</h2>
@@ -103,6 +113,7 @@ export default function ShareSheet({ trip, onClose, leaving, swap }: { trip: Tri
             })()}
           </div>
           {progress}
+          <h3>Chi segue</h3>
           <div className="stack">
             <button className="btn" onClick={() => void sendLink()}>Invia il link</button>
             <button className="btn ghost" onClick={() => void copyLink()}>Copia il link</button>
@@ -120,12 +131,15 @@ export default function ShareSheet({ trip, onClose, leaving, swap }: { trip: Tri
           <p className="small">
             Chi ha il link può seguire il tuo viaggio, mandalo a chi vuoi. Se finisce a qualcuno di troppo, smetti di condividere e ricomincia così il link nuovo sarà diverso.
           </p>
+          <Team trip={trip} />
           {!confirmStop ? (
             <button className="btn danger" onClick={() => setConfirmStop(true)}>Smetti di condividere</button>
           ) : (
             <div className="stack">
               <p className="small" style={{ margin: 0 }}>
-                Il viaggio si cancella dal server e chi lo segue non riceve più novità, ma tiene ciò che ha già visto. Sul tuo telefono non cambia niente.
+                {share.team
+                  ? 'Il viaggio si cancella dal server. Chi viaggia con te e chi lo segue non ricevono più novità, ma tengono ciò che hanno già. Sul tuo telefono non cambia niente.'
+                  : 'Il viaggio si cancella dal server e chi lo segue non riceve più novità, ma tiene ciò che ha già visto. Sul tuo telefono non cambia niente.'}
               </p>
               <button className="btn danger" disabled={working} onClick={() => void run(async () => { await stopSharing(trip.id); onClose() })}>
                 Smetti di condividere
@@ -137,5 +151,97 @@ export default function ShareSheet({ trip, onClose, leaving, swap }: { trip: Tri
       )}
       {msg && <p className="small" role="status">{msg}</p>}
     </Sheet>
+  )
+}
+
+/**
+ * VIAGGIA INSIEME (fase 3): chi c'è, e gli inviti. Un invito per persona, che
+ * vale una volta sola e 7 giorni. Il link dell'invito porta un segreto in più
+ * di quello per chi segue (sync.ts, `invite`).
+ */
+function Team({ trip }: { trip: Trip }) {
+  const share = useLiveQuery(() => db.shares.get(trip.id), [trip.id])
+  const [info, setInfo] = useState<TeamInfo>()
+  const [link, setLink] = useState<string>()
+  const [working, setWorking] = useState(false)
+  const [msg, setMsg] = useState<string>()
+  const [round, setRound] = useState(0)
+  useEffect(() => {
+    let alive = true
+    teamInfo(trip.id).then(
+      (x) => alive && setInfo(x),
+      () => alive && setMsg("Serve la connessione per vedere chi c'è nel viaggio."),
+    )
+    return () => {
+      alive = false
+    }
+  }, [trip.id, round])
+
+  async function run(job: () => Promise<void>) {
+    setWorking(true)
+    setMsg(undefined)
+    try {
+      await job()
+    } catch (e) {
+      setMsg(e instanceof Error ? e.message : String(e))
+    } finally {
+      setWorking(false)
+      setRound((n) => n + 1)
+    }
+  }
+
+  async function send() {
+    if (!link) return
+    try {
+      if (navigator.share) await navigator.share({ title: trip.name, text: `Vieni nel viaggio «${trip.name}» su MyTrip`, url: link })
+      else {
+        await navigator.clipboard.writeText(link)
+        setMsg('Link copiato negli appunti.')
+      }
+    } catch {
+      // Condivisione annullata: niente da dire.
+    }
+  }
+
+  const may = canInvite(share)
+  const full = info && info.people.length + info.pending >= MAX_TEAM
+  const mine = Object.keys(share?.invites ?? {}).length
+  const names = info?.people.map((p) => (p.me ? `${p.name ?? 'tu'} (tu)` : (p.name ?? 'qualcuno senza nome'))) ?? []
+
+  return (
+    <>
+      <h3>Viaggia insieme</h3>
+      {may && <p className="small">Invita chi viaggia con te. Potrà aggiungere le sue foto al viaggio e vedere quelle di tutti.</p>}
+      {info && (
+        <p className="small">
+          Nel viaggio: {names.join(', ')}.
+          {info.pending > 0 && ` ${info.pending === 1 ? '1 invito in attesa' : `${info.pending} inviti in attesa`}.`}
+        </p>
+      )}
+      {may && (
+        <div className="stack">
+          {link ? (
+            <>
+              <p className="small" style={{ margin: 0 }}>Manda questo link a una persona sola. Vale 7 giorni.</p>
+              <button className="btn" onClick={() => void send()}>Invia l'invito</button>
+              <button className="btn ghost" onClick={() => void navigator.clipboard.writeText(link).then(() => setMsg('Link copiato negli appunti.'), () => setMsg("Non riesco a copiare: usa «Invia l'invito»."))}>Copia l'invito</button>
+              <button className="btn ghost" onClick={() => setLink(undefined)}>Fatto</button>
+            </>
+          ) : full ? (
+            <p className="small" style={{ margin: 0 }}>Nel viaggio ci sono già 10 persone.</p>
+          ) : (
+            <button className="btn" disabled={working} onClick={() => void run(async () => setLink(await invite(trip.id)))}>
+              {working ? "Preparo l'invito…" : 'Invita una persona'}
+            </button>
+          )}
+          {mine > 0 && !link && (
+            <button className="btn ghost" disabled={working} onClick={() => void run(() => cancelInvites(trip.id))}>
+              {mine === 1 ? 'Annulla il tuo invito in attesa' : 'Annulla i tuoi inviti in attesa'}
+            </button>
+          )}
+        </div>
+      )}
+      {msg && <p className="small" role="status">{msg}</p>}
+    </>
   )
 }

@@ -26,7 +26,7 @@ import MergeSheet from './MergeSheet'
 import LodgingSheet from './LodgingSheet'
 import { addDays, isNight, nightDay, nightId, nightOfStay } from './nights'
 import NotifySheet from './NotifySheet'
-import { leaveShare, pullShare, useSyncStatus } from './sync'
+import { leaveShare, pullShare, pushShare, useSyncStatus } from './sync'
 import type { Route } from './App'
 
 type Panel =
@@ -107,11 +107,19 @@ export default function TripScreen({ id, initialStop, go }: { id: string; initia
    * lettura, niente import né modifiche; all'apertura si chiedono le novità.
    */
   const share = useLiveQuery(() => db.shares.get(id), [id])
-  const readOnly = share?.role === 'follow'
+  /**
+   * Viaggio insieme (fase 3): chi è entrato con un invito. Da partecipante base
+   * aggiunge e toglie solo le sue foto, il resto lo guarda come chi segue.
+   */
+  const member = share?.role === 'member'
+  const followed = share?.role === 'follow'
+  const readOnly = followed || (member && share.ruolo !== 'modifica')
+  const together = member || !!share?.team
   const sync = useSyncStatus(id)
   useEffect(() => {
-    if (readOnly) void pullShare(id)
-  }, [id, readOnly])
+    if (followed) void pullShare(id)
+    else if (together) void pushShare(id)
+  }, [id, followed, together])
 
   /**
    * «Aggiorna ora» con un riscontro (richiesta dell'utente, 30/10/2026): senza
@@ -125,7 +133,7 @@ export default function TripScreen({ id, initialStop, go }: { id: string; initia
     setChecked(undefined)
     const before = await db.shares.get(id)
     const n0 = await db.photos.where('tripId').equals(id).count()
-    await Promise.all([pullShare(id), new Promise((r) => setTimeout(r, 700))])
+    await Promise.all([member ? pushShare(id) : pullShare(id), new Promise((r) => setTimeout(r, 700))])
     const after = await db.shares.get(id)
     const n1 = await db.photos.where('tripId').equals(id).count()
     setChecking(false)
@@ -429,9 +437,9 @@ export default function TripScreen({ id, initialStop, go }: { id: string; initia
           </p>
           {share && (
             <p className="small share-line">
-              {readOnly ? (share.by ? `👁 Viaggio di ${share.by}` : '👁 Viaggio seguito') : '📡 Condiviso in diretta'}
+              {together ? '👥 Viaggio insieme' : followed ? (share.by ? `👁 Viaggio di ${share.by}` : '👁 Viaggio seguito') : '📡 Condiviso in diretta'}
               {sync.busy
-                ? readOnly
+                ? followed
                   ? ' · scarico le novità…'
                   : ' · carico le novità…'
                 : share.error
@@ -460,12 +468,12 @@ export default function TripScreen({ id, initialStop, go }: { id: string; initia
 
       {data.stops.length === 0 && (
         <div className="empty-state">
-          <h2>{readOnly ? 'Ancora nessuna foto' : 'Aggiungi le foto'}</h2>
-          <p>{readOnly ? 'Arriveranno qui man mano, si staranno preparando.' : 'Scegli le foto del viaggio dalla Libreria foto. Entrano solo quelle con data e posizione.'}</p>
+          <h2>{followed ? 'Ancora nessuna foto' : 'Aggiungi le foto'}</h2>
+          <p>{followed ? 'Arriveranno qui man mano, si staranno preparando.' : 'Scegli le foto del viaggio dalla Libreria foto. Entrano solo quelle con data e posizione.'}</p>
         </div>
       )}
 
-      {!readOnly && (
+      {!followed && !share?.ended && (
       <div style={{ marginTop: 14 }}>
         <label className="btn">
           <IconPhotos /> Aggiungi foto
@@ -663,6 +671,7 @@ export default function TripScreen({ id, initialStop, go }: { id: string; initia
           photos={byStop.get(stop.id) ?? []}
           color={trip.color}
           readOnly={readOnly}
+          ownPhotos={member}
           prev={data.stops[stopIndex - 1]}
           next={data.stops[stopIndex + 1]}
           onClose={() => setOpenStop(undefined)}
@@ -834,26 +843,37 @@ export default function TripScreen({ id, initialStop, go }: { id: string; initia
             <>
               <div className="stack">
                 {/* Non più condiviso: niente notifiche né aggiornamenti (revisione, U2). */}
+                {member && (
+                  <button className="btn ghost" onClick={() => swapTo({ kind: 'share' })}><span aria-hidden="true">👥</span> Chi c'è nel viaggio</button>
+                )}
                 {!share?.ended && (
                   <>
-                    <button className="btn ghost" onClick={() => swapTo({ kind: 'notify' })}>
+                    {followed && <button className="btn ghost" onClick={() => swapTo({ kind: 'notify' })}>
                       <span aria-hidden="true">🔔</span> Notifiche · {share?.notify ? (share.notify.mode === 'each' ? 'a ogni novità' : `ogni giorno alle ${share.notify.hour}`) : 'spente'}
-                    </button>
+                    </button>}
                     <button className="btn ghost" disabled={checking || sync.busy} onClick={() => void refreshNow()}>{checking || sync.busy ? 'Controllo le novità…' : 'Aggiorna ora'}</button>
                     {checked && <p className="small" role="status" style={{ margin: 0, textAlign: 'center' }}>{checked}</p>}
                   </>
                 )}
                 <button className="btn ghost" onClick={() => void deliver(() => exportKml(id))} disabled={data.stops.length === 0}>Esporta per Google Maps</button>
-                <button className="btn danger" onClick={() => setPanel({ kind: 'delete' })}>Smetti di seguire</button>
+                <button className="btn danger" onClick={() => setPanel({ kind: 'delete' })}>{member ? 'Esci dal viaggio' : 'Smetti di seguire'}</button>
               </div>
               <p className="small">
-                {share?.ended ? 'Non è più condiviso, resta quello che hai già scaricato. Ora esiste solo su questo telefono, tienilo nel backup.' : 'Segui questo viaggio in sola lettura. Le novità arrivano da sole quando apri l\'app.'}
+                {share?.ended
+                  ? 'Non è più condiviso, resta quello che hai già scaricato. Ora esiste solo su questo telefono, tienilo nel backup.'
+                  : member
+                    ? 'Puoi aggiungere le tue foto e togliere quelle che hai aggiunto tu. Le novità degli altri arrivano da sole quando apri l\'app.'
+                    : 'Segui questo viaggio in sola lettura. Le novità arrivano da sole quando apri l\'app.'}
               </p>
             </>
           ) : (
           <>
           <div className="stack">
-            <button className="btn ghost" onClick={() => swapTo({ kind: 'share' })}><span aria-hidden="true">📡</span> Condividi in diretta{share ? ' · attiva' : ''}</button>
+            {member ? (
+              <button className="btn ghost" onClick={() => swapTo({ kind: 'share' })}><span aria-hidden="true">👥</span> Chi c'è nel viaggio</button>
+            ) : (
+              <button className="btn ghost" onClick={() => swapTo({ kind: 'share' })}><span aria-hidden="true">📡</span> Condividi e viaggia insieme{share ? ' · attivo' : ''}</button>
+            )}
             <button className="btn ghost" onClick={() => swapTo({ kind: 'rename', value: trip.name, type: trip.kind ?? 'piacere' })}>Nome e tipo di viaggio</button>
             <button className="btn ghost" onClick={() => swapTo({ kind: 'cover' })}>Scegli la copertina</button>
             <button className="btn ghost" onClick={() => swapTo({ kind: 'color' })}>
@@ -861,7 +881,7 @@ export default function TripScreen({ id, initialStop, go }: { id: string; initia
             </button>
             <button className="btn ghost" onClick={() => swapTo({ kind: 'merge' })}>Unisci un viaggio ricevuto</button>
             <button className="btn ghost" onClick={() => void deliver(() => exportKml(id))} disabled={data.stops.length === 0}>Esporta per Google Maps</button>
-            <button className="btn danger" onClick={() => setPanel({ kind: 'delete' })}>Elimina il viaggio</button>
+            <button className="btn danger" onClick={() => setPanel({ kind: 'delete' })}>{member ? 'Esci dal viaggio' : 'Elimina il viaggio'}</button>
           </div>
           <p className="small">Per salvare il viaggio o passarlo a qualcuno: Impostazioni › Backup e ripristino › Esporta alcuni viaggi.</p>
           <p className="small">
@@ -929,16 +949,20 @@ export default function TripScreen({ id, initialStop, go }: { id: string; initia
 
       {panel.kind === 'delete' && (
         <Sheet onClose={() => setPanel({ kind: 'none' })}>
-          <h2>{readOnly ? `Smettere di seguire «${trip.name}»?` : `Eliminare «${trip.name}»?`}</h2>
+          <h2>{member ? `Uscire da «${trip.name}»?` : followed ? `Smettere di seguire «${trip.name}»?` : `Eliminare «${trip.name}»?`}</h2>
           <p className="small">
-            {readOnly
+            {member
+              ? 'Il viaggio sparisce da questo telefono. Le foto che hai aggiunto restano agli altri.'
+              : followed
               ? 'Il viaggio sparisce da questo telefono. Chi lo condivide non perde niente.'
               : `Si cancellano dall'app ${plural(data.stops.length, 'tappa', 'tappe')} e ${plural(data.photos.length, 'miniatura', 'miniature')}. Le foto originali nella galleria non si toccano. Se vuoi tenerne una copia, prima esportalo da Impostazioni › Backup e ripristino.`}
           </p>
           {/* Avviso a parte (scelta dell'utente, 3/11/2026): la condivisione non torna con un backup. */}
-          {!readOnly && share?.role === 'owner' && (
+          {share?.role === 'owner' && (
             <p className="note-box warm">
-              È condiviso in diretta. Eliminandolo smetti di condividerlo e chi lo segue non riceverà più novità.
+              {share.team
+                ? 'È un viaggio insieme. Eliminandolo lo chiudi per tutti: chi viaggia con te non potrà più aggiungere foto e chi lo segue non riceverà più novità.'
+                : 'È condiviso in diretta. Eliminandolo smetti di condividerlo e chi lo segue non riceverà più novità.'}
             </p>
           )}
           <div className="stack">
@@ -952,7 +976,7 @@ export default function TripScreen({ id, initialStop, go }: { id: string; initia
                 go({ name: 'home' })
               }}
             >
-              {readOnly ? 'Smetti di seguire' : 'Elimina il viaggio'}
+              {member ? 'Esci dal viaggio' : followed ? 'Smetti di seguire' : 'Elimina il viaggio'}
             </button>
             <button className="btn ghost" onClick={() => setPanel({ kind: 'none' })}>Annulla</button>
           </div>

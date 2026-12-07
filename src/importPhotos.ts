@@ -1,4 +1,5 @@
-import { db, newId, stopSummary, toStored, type Photo, type Stop } from './db'
+import { db, followedTripIds, newId, stopSummary, toStored, type Photo, type Stop } from './db'
+import { getProfile } from './profile'
 import { photoKey, readMeta } from './exif'
 import { makeThumb } from './thumb'
 import { getGrouping } from './grouping'
@@ -46,6 +47,13 @@ export async function importPhotos(
 ): Promise<ImportReport> {
   const report: ImportReport = { added: 0, duplicates: 0, rejected: [] }
   let ready: Omit<Photo, 'stopId'>[] = []
+  // ⚠️ Le foto dei viaggi seguiti sono di altri: non contano come «già
+  // presenti» (revisione A1). Prima una foto vista in un viaggio seguito non si
+  // poteva più importare nei propri viaggi.
+  const followed = await followedTripIds()
+  // Viaggio insieme (fase 3): le mie foto portano il mio nome, come quelle
+  // arrivate da un altro viaggiatore.
+  const by = (await db.shares.get(tripId))?.role === 'member' ? getProfile().name : undefined
 
   /**
    * Si salva a gruppi e non tutto alla fine: se iOS interrompe l'app a metà
@@ -69,14 +77,14 @@ export async function importPhotos(
       continue
     }
     const key = photoKey(result.meta)
-    const exists = (await db.photos.where('key').equals(key).count()) > 0 || ready.some((p) => p.key === key)
+    const exists = (await db.photos.where('key').equals(key).filter((p) => !followed.has(p.tripId)).count()) > 0 || ready.some((p) => p.key === key)
     if (exists) {
       report.duplicates++
       continue
     }
     try {
       const thumb = await makeThumb(file)
-      ready.push({ id: newId(), tripId, key, ...result.meta, thumb: await toStored(thumb.blob), width: thumb.width, height: thumb.height, name: file.name })
+      ready.push({ id: newId(), tripId, key, ...result.meta, thumb: await toStored(thumb.blob), width: thumb.width, height: thumb.height, name: file.name, ...(by ? { by } : {}) })
     } catch {
       report.rejected.push({ name: file.name, reason: 'illeggibile' })
     }

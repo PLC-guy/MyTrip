@@ -1,4 +1,4 @@
-import { asStored, db, stopSummary, type Photo, type Route, type Share, type Stop, type Trip } from './db'
+import { asStored, db, followedTripIds, stopSummary, type Photo, type Route, type Share, type Stop, type Trip } from './db'
 import { forgetThumbs } from './thumbUrl'
 import { currentPushSub, NEEDS_NEWER } from './sync'
 import { cleanGrouping, getGrouping, setGrouping, type Grouping } from './grouping'
@@ -510,7 +510,14 @@ async function writeImport(data: ParsedImport['data'], file: File, withShares: b
   // (anche con un file «leggero»).
   const localTrips = new Map((await db.trips.bulkGet(data.trips.map((t) => t.id))).flatMap((t) => (t ? [[t.id, t] as const] : [])))
   const localStops = new Map((await db.stops.bulkGet(data.stops.map((s) => s.id))).flatMap((s) => (s ? [[s.id, s] as const] : [])))
-  const knownKeys = new Set(await db.photos.where('key').anyOf(data.photos.map((p) => p.key)).keys())
+  // Le foto dei viaggi seguiti sono di altri: la stessa foto nei miei viaggi
+  // entra lo stesso (revisione A1). Solo chiavi e id, niente miniature.
+  const followedPhotos = new Set(await db.photos.where('tripId').anyOf([...(await followedTripIds())]).primaryKeys())
+  const knownKeys = new Set<string>()
+  await db.photos
+    .where('key')
+    .anyOf(data.photos.map((p) => p.key))
+    .eachKey((key, cursor) => void (followedPhotos.has(cursor.primaryKey as string) || knownKeys.add(key as string)))
   const photos = data.photos.filter((p) => {
     if (photoOwner.has(p.id) || knownKeys.has(p.key)) return false
     knownKeys.add(p.key)

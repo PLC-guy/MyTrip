@@ -1,4 +1,4 @@
-import { db, newId, stopSummary, type Lodging, type Photo, type Stop, type Trip } from './db'
+import { db, followedTripIds, newId, stopSummary, type Lodging, type Photo, type Stop, type Trip } from './db'
 import { dataUrlToStored, type ExportFile, type PhotoFile } from './backup'
 import { distanceM } from './importPhotos'
 import { getGrouping } from './grouping'
@@ -73,10 +73,15 @@ export async function planMerge(targetId: string, data: ExportFile, fromTripId: 
   const fileStops = data.stops.filter((s) => s.tripId === fromTripId).sort((a, b) => a.start - b.start)
   const filePhotos = data.photos.filter((p) => p.tripId === fromTripId)
 
-  // Foto già sul telefono: stesso id o stessa impronta, in qualunque viaggio.
-  const byId = new Map((await db.photos.bulkGet(filePhotos.map((p) => p.id))).flatMap((p) => (p ? [[p.id, p] as const] : [])))
-  const byKey = new Map((await db.photos.where('key').anyOf(filePhotos.map((p) => p.key)).toArray()).map((p) => [p.key, p] as const))
+  // Foto già sul telefono: stesso id o stessa impronta, in qualunque viaggio
+  // tranne quelli seguiti, che sono di altri (revisione A1). Una foto il cui
+  // id c'è già in un viaggio seguito entra con un id nuovo.
+  const followed = await followedTripIds()
+  const sameId = (await db.photos.bulkGet(filePhotos.map((p) => p.id))).flatMap((p) => (p ? [p] : []))
+  const byId = new Map(sameId.filter((p) => !followed.has(p.tripId)).map((p) => [p.id, p] as const))
+  const byKey = new Map((await db.photos.where('key').anyOf(filePhotos.map((p) => p.key)).toArray()).filter((p) => !followed.has(p.tripId)).map((p) => [p.key, p] as const))
   const localOf = (p: PhotoFile) => byId.get(p.id) ?? byKey.get(p.key)
+  const rename = new Map(sameId.filter((p) => followed.has(p.tripId)).map((p) => [p.id, newId()] as const))
 
   const mine = await db.stops.where('tripId').equals(targetId).toArray()
   const mineById = new Map(mine.map((s) => [s.id, s]))
@@ -120,7 +125,7 @@ export async function planMerge(targetId: string, data: ExportFile, fromTripId: 
 
     // Il locale punta a una foto: se quella c'era già, ha l'id di qui.
     const dish = fs.meal?.photoId ? filePhotos.find((p) => p.id === fs.meal!.photoId) : undefined
-    const meal = fs.meal && { ...fs.meal, photoId: (dish && localOf(dish)?.id) ?? fs.meal.photoId }
+    const meal = fs.meal && { ...fs.meal, photoId: (dish && (localOf(dish)?.id ?? rename.get(dish.id))) ?? fs.meal.photoId }
 
     if (match) {
       const cur = out.get(match.id) ?? { ...match }
@@ -150,12 +155,12 @@ export async function planMerge(targetId: string, data: ExportFile, fromTripId: 
       }
       // Solo le tappe cambiate: se non cambia nulla, non c'è niente da unire.
       if (out.has(match.id) || JSON.stringify(cur) !== before) out.set(match.id, cur)
-      photos.push(...fresh.map((p) => ({ ...p, tripId: targetId, stopId: match!.id, by: p.by ?? by, thumb: dataUrlToStored(p.thumb) })))
+      photos.push(...fresh.map((p) => ({ ...p, id: rename.get(p.id) ?? p.id, tripId: targetId, stopId: match!.id, by: p.by ?? by, thumb: dataUrlToStored(p.thumb) })))
     } else if (fresh.length) {
       const id = takenStopIds.has(fs.id) ? newId() : fs.id
       out.set(id, { ...fs, ...stopSummary(fresh), id, tripId: targetId, meal, note: fs.note && signed(fs.note, by) })
       newStops++
-      photos.push(...fresh.map((p) => ({ ...p, tripId: targetId, stopId: id, by: p.by ?? by, thumb: dataUrlToStored(p.thumb) })))
+      photos.push(...fresh.map((p) => ({ ...p, id: rename.get(p.id) ?? p.id, tripId: targetId, stopId: id, by: p.by ?? by, thumb: dataUrlToStored(p.thumb) })))
     }
   }
 

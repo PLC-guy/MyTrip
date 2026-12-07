@@ -238,7 +238,7 @@ export default function HomeScreen({ go, follow }: { go: (r: Route) => void; fol
               <span className="dot" style={{ background: r.trip.color }} />
               {follow ? (follow.by ? `👁 Viaggio di ${follow.by}` : '👁 Viaggio seguito') : r.trip.kind === 'lavoro' ? '💼 Lavoro' : 'Piacere'}
               {r.stops.length ? ` · ${r.stops[0].first.slice(0, 4)}` : ''}
-              {r.share?.role === 'owner' ? ' · 📡 In diretta' : ''}
+              {(r.share?.role === 'member' && !r.share.ended) || r.share?.team ? ' · 👥 Insieme' : r.share?.role === 'owner' ? ' · 📡 In diretta' : ''}
             </span>
             {follow && !follow.ended && live(r) ? (
               <span className="live-badge">in viaggio adesso</span>

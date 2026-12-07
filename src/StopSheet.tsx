@@ -19,6 +19,11 @@ interface Props {
   color: string
   /** Viaggio seguito da un altro telefono (sync.ts): si guarda e basta. */
   readOnly?: boolean
+  /**
+   * Viaggio insieme da partecipante base (fase 3): come `readOnly`, ma le
+   * proprie foto (col proprio nome) si possono togliere.
+   */
+  ownPhotos?: boolean
   /** Tappe vicine nella cronologia, per unire. */
   prev?: Stop
   next?: Stop
@@ -29,7 +34,7 @@ interface Props {
 
 type Ask = { kind: 'delete'; photo: Photo } | { kind: 'split'; photo: Photo } | { kind: 'merge'; other: Stop; into: 'prev' | 'next' } | { kind: 'meal'; photo?: Photo } | { kind: 'maps' }
 
-export default function StopSheet({ stop, photos, color, readOnly, prev, next, onClose, onOpen }: Props) {
+export default function StopSheet({ stop, photos, color, readOnly, ownPhotos, prev, next, onClose, onOpen }: Props) {
   const [note, setNote] = useState(stop.note ?? '')
   const [renaming, setRenaming] = useState<string>()
   const [ask, setAsk] = useState<Ask>()
@@ -137,7 +142,7 @@ export default function StopSheet({ stop, photos, color, readOnly, prev, next, o
                     <IconScissors />
                   </button>
                 )}
-                {editing && (
+                {(editing || (readOnly && ownPhotos && !!me && p.by === me)) && (
                   <button aria-label="Togli questa foto" onClick={() => setAsk({ kind: 'delete', photo: p })}>
                     <IconTrash />
                   </button>

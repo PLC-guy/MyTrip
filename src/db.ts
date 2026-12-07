@@ -189,30 +189,31 @@ export interface Route {
 }
 
 /**
- * Viaggio condiviso in diretta (sync.ts): da chi viaggia (`owner`) o da chi lo
- * segue (`follow`, in sola lettura). Una riga per viaggio, a parte dal viaggio
+ * Viaggio condiviso in diretta (sync.ts): da chi viaggia (`owner`, il
+ * creatore), da chi è entrato con un invito (`member`, viaggi insieme, fase 3)
+ * o da chi lo segue (`follow`, in sola lettura). Una riga per viaggio, a parte dal viaggio
  * stesso: così non finisce negli export da mandare ad altri.
  * ⚠️ `token` è il permesso di scrittura: non deve mai uscire dal telefono, se
  * non nel backup completo.
  */
 export interface Share {
   tripId: string
-  role: 'owner' | 'follow'
+  role: 'owner' | 'follow' | 'member'
   /** Id casuale del viaggio sul server. */
   id: string
   /** Chiave AES della cifratura (crypt.ts). */
   key: string
-  /** Solo owner: permesso di scrittura. */
+  /** Owner e member: permesso di scrittura (ognuno il suo). */
   token?: string
   /** Versione dell'indice caricato (owner) o scaricato (follow). */
   v?: string
-  /** Solo owner: foto già caricate → peso della miniatura (se cambia, si ricarica). */
+  /** Owner e member: foto già sul server → peso della miniatura (se cambia, si ricarica). */
   sent?: Record<string, number>
   /** Ultimo aggiornamento riuscito. */
   at?: number
   /** Ultimo errore, da mostrare; sparisce al primo aggiornamento riuscito. */
   error?: string
-  /** Solo follow: nome di chi viaggia (profile.ts), arrivato cifrato con l'indice. */
+  /** Follow e member: nome del creatore (profile.ts), arrivato cifrato con l'indice. */
   by?: string
   /**
    * Solo follow: quando ci si è accorti che chi viaggia ha smesso di condividere.
@@ -235,12 +236,27 @@ export interface Share {
   /** Solo owner: foto nuove il cui avviso a chi segue aspetta i nomi dei luoghi (sync.ts). */
   note?: { ids: string[]; since: number }
   /**
-   * Solo owner: schede già sul server (fase 2, sync.ts) → [impronta, numero
-   * d'ordine]. Impronta vuota = scheda tolta, il server ne tiene il numero.
+   * Owner e member: schede già sul server (fase 2, sync.ts) → [impronta, numero
+   * d'ordine, 1 se l'ho creata io]. Impronta vuota = scheda tolta (il server ne
+   * tiene il numero) o scheda di un altro che non rimando mai.
    */
-  cards?: Record<string, [string, number]>
-  /** Solo follow: numero d'ordine dell'ultima scheda scaricata e messa a posto. */
+  cards?: Record<string, [string, number] | [string, number, 1]>
+  /**
+   * Numero d'ordine dell'ultima scheda scaricata e messa a posto: chi segue, chi
+   * è entrato con un invito e il creatore di un viaggio insieme.
+   */
   seq?: number
+  /** Solo member: il mio codice nel viaggio (sul server), e cosa posso fare. */
+  mid?: string
+  ruolo?: 'base' | 'modifica'
+  /**
+   * Viaggio insieme (fase 3): codice → nome di chi è nel viaggio, dalle schede
+   * `m/<codice>`. Nel creatore c'è appena invita qualcuno: da lì scarica
+   * anche le novità degli altri.
+   */
+  team?: Record<string, string>
+  /** Owner e member: inviti fatti da questo telefono e non ancora annullati → scadenza. */
+  invites?: Record<string, number>
   /** Solo follow: tappe ricreate qui per foto arrivate senza la loro tappa (sync.ts). */
   fill?: string[]
   /** Solo owner: il server ha chiuso il link (per esempio scaduto). Si aspetta «Smetti di condividere». */
