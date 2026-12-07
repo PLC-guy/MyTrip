@@ -147,6 +147,14 @@ const MAX_TEAM = 10
 const INVITE_MS = 7 * 86_400_000
 const CREATOR = 'c'
 const HEX64 = /^[0-9a-f]{64}$/
+/** Codice di un partecipante (fase 4). */
+const MID = /^[A-Za-z0-9_-]{8}$/
+/**
+ * Fase 4: chi non apre l'app da AWAY_MS esce da solo (le sue foto restano).
+ * Se è il creatore, il ruolo passa prima a chi ha la modifica, poi a chi è
+ * entrato per primo.
+ */
+const AWAY_MS = 30 * 86_400_000
 
 /** Errore con il suo codice HTTP, da mostrare senza dettagli interni. */
 class Refused extends Error {
@@ -238,6 +246,15 @@ export default {
         return reply(text ?? TEXTS[code], code, code === 200 ? { 'Content-Type': 'application/json' } : {})
       }
       if ((m = new RegExp(`^/s/${ID}/esci$`).exec(path)) && req.method === 'POST') return answer(await tripOf(env, m[1]).leave(m[1], bearer(req)))
+      // FASE 4, solo il creatore: ruolo di un partecipante, escluderlo, passargli il ruolo di creatore.
+      if ((m = new RegExp(`^/s/${ID}/(ruolo|escludi|passa)$`).exec(path)) && req.method === 'POST') {
+        const x = await req.json().catch(() => ({}))
+        if (typeof x.m !== 'string' || !MID.test(x.m)) return reply('partecipante non valido', 400)
+        if (m[2] === 'ruolo' && x.r !== 'base' && x.r !== 'modifica') return reply('ruolo non valido', 400)
+        const trip = tripOf(env, m[1])
+        const [code, text] = m[2] === 'ruolo' ? await trip.setRole(m[1], bearer(req), x.m, x.r) : m[2] === 'escludi' ? await trip.exclude(m[1], bearer(req), x.m) : await trip.handOver(m[1], bearer(req), x.m)
+        return reply(text ?? TEXTS[code], code, code === 200 && text ? { 'Content-Type': 'application/json' } : {})
+      }
       if ((m = new RegExp(`^/s/${ID}/n$`).exec(path)) && req.method === 'POST') {
         const { c } = await req.json()
         if (typeof c !== 'string' || c.length > 600) return reply('messaggio non valido', 400)
@@ -616,6 +633,8 @@ export class Viaggio extends DurableObject {
     if (refused.length) return [403, JSON.stringify({ k: refused.map((c) => c.k) })]
     const conflicts = list.filter((c) => c.base !== NO_BASE && (now.get(c.k)?.seq ?? 0) !== c.base)
     if (conflicts.length) return [409, JSON.stringify({ c: conflicts.map((c) => [c.k, now.get(c.k)?.seq ?? 0]) })]
+    // Schede che nascono adesso (o rinascono dopo essere state tolte): chi le scrive ne è l'autore.
+    const fresh = new Set(list.filter((c) => now.get(c.k)?.b == null).map((c) => c.k))
     const k = this.cardsTally()
     let n = k.n
     let b = k.b
@@ -638,7 +657,12 @@ export class Viaggio extends DurableObject {
       seq++
       this.sql.exec('INSERT INTO schede VALUES (?, ?, ?) ON CONFLICT(k) DO UPDATE SET seq = excluded.seq, dati = excluded.dati', c.k, seq, c.data ?? null)
       // Chi la crea ne resta l'autore (anche se poi la cambia chi ha la modifica).
-      if (io.mid !== CREATOR) this.sql.exec('INSERT INTO autori VALUES (?, ?) ON CONFLICT(nome) DO NOTHING', `c/${c.k}`, io.mid)
+      // ⚠️ Solo alla nascita: prima (fase 3) chi cambiava per primo una
+      // scheda del creatore ne diventava l'autore.
+      if (fresh.has(c.k) && c.data) {
+        if (io.mid === CREATOR) this.sql.exec('DELETE FROM autori WHERE nome = ?', `c/${c.k}`)
+        else this.sql.exec('INSERT INTO autori VALUES (?, ?) ON CONFLICT(nome) DO UPDATE SET mid = excluded.mid', `c/${c.k}`, io.mid)
+      }
       q.push(seq)
     }
     this.set('seq', seq)
@@ -702,8 +726,88 @@ export class Viaggio extends DurableObject {
   async seen(id, token) {
     const io = await this.who(id, token)
     if (!io) return false
-    if (io.mid !== CREATOR) this.sql.exec('UPDATE membri SET visto = ? WHERE mid = ?', Date.now(), io.mid)
+    this.touch(io)
     return true
+  }
+
+  /** Chi chiama è vivo: si segna, poi si guarda chi non c'è più. */
+  touch(io) {
+    if (io.mid !== CREATOR) this.sql.exec('UPDATE membri SET visto = ? WHERE mid = ?', Date.now(), io.mid)
+    else this.set('visto_c', Date.now())
+    this.tidy()
+  }
+
+  /**
+   * ⚠️ CHI NON C'È PIÙ (fase 4). Chi non si fa vivo da AWAY_MS esce da solo.
+   * Il creatore sparito passa il ruolo (a chi ha la modifica ed è entrato per
+   * primo, altrimenti a chi è entrato per primo) e poi esce anche lui. Gira a
+   * ogni «ci sono ancora» e a ogni «chi c'è»: niente giri notturni su tutti gli
+   * archivi. Un viaggio dove non si fa vivo nessuno lo chiude la scadenza.
+   */
+  tidy() {
+    const now = Date.now()
+    // Viaggi nati prima della fase 4: il conto parte da adesso.
+    if (this.s.visto_c == null) this.set('visto_c', now)
+    for (const r of this.sql.exec('SELECT mid FROM membri WHERE visto < ?', now - AWAY_MS).toArray()) this.drop(r.mid)
+    if (this.s.visto_c >= now - AWAY_MS) return
+    const next = this.sql.exec("SELECT mid FROM membri ORDER BY ruolo = 'modifica' DESC, entrato LIMIT 1").toArray()[0]
+    if (next) this.drop(this.handTo(next.mid))
+  }
+
+  /** Fuori dal viaggio: le sue foto restano, i suoi inviti non valgono più. */
+  drop(mid) {
+    this.sql.exec('DELETE FROM membri WHERE mid = ?', mid)
+    this.sql.exec('DELETE FROM inviti WHERE da = ?', mid)
+  }
+
+  /**
+   * Il ruolo di creatore passa a `mid`: il suo permesso diventa quello del
+   * creatore, e il creatore di prima diventa un partecipante con la modifica,
+   * con un codice nuovo (restituito). Le cose del creatore di prima restano
+   * sue (`autori`), quelle del nuovo diventano «del creatore». Senza attese.
+   */
+  handTo(mid) {
+    const m = this.sql.exec('SELECT h, visto FROM membri WHERE mid = ?', mid).toArray()[0]
+    const nuovo = b64u(crypto.getRandomValues(new Uint8Array(6)))
+    this.cardsTable()
+    this.sql.exec("INSERT INTO autori SELECT 'c/' || k, ? FROM schede WHERE dati IS NOT NULL AND k NOT LIKE 'm/%' ON CONFLICT(nome) DO NOTHING", nuovo)
+    this.sql.exec("INSERT INTO autori SELECT DISTINCT nome, ? FROM pezzi WHERE nome != 'm' ON CONFLICT(nome) DO NOTHING", nuovo)
+    this.sql.exec('INSERT INTO autori SELECT nome, ? FROM in_kv WHERE 1 ON CONFLICT(nome) DO NOTHING', nuovo)
+    this.sql.exec('DELETE FROM autori WHERE mid = ?', mid)
+    this.sql.exec('UPDATE inviti SET da = ? WHERE da = ?', nuovo, CREATOR)
+    this.sql.exec('UPDATE inviti SET da = ? WHERE da = ?', CREATOR, mid)
+    this.sql.exec('DELETE FROM membri WHERE mid = ?', mid)
+    // Il creatore di prima resta il primo entrato.
+    this.sql.exec("INSERT INTO membri VALUES (?, ?, 'modifica', 0, ?)", nuovo, this.s.permesso, this.s.visto_c ?? Date.now())
+    this.set('permesso', m.h)
+    this.set('visto_c', m.visto)
+    return nuovo
+  }
+
+  /** Solo il creatore: il ruolo di un partecipante (base o modifica). */
+  async setRole(id, token, mid, ruolo) {
+    const io = await this.who(id, token)
+    if (io?.mid !== CREATOR) return [403]
+    if (!this.sql.exec('SELECT 1 FROM membri WHERE mid = ?', mid).toArray().length) return [404]
+    this.sql.exec('UPDATE membri SET ruolo = ? WHERE mid = ?', ruolo, mid)
+    return [200]
+  }
+
+  /** Solo il creatore: fuori un partecipante, senza cambiare niente agli altri. */
+  async exclude(id, token, mid) {
+    const io = await this.who(id, token)
+    if (io?.mid !== CREATOR) return [403]
+    if (!this.sql.exec('SELECT 1 FROM membri WHERE mid = ?', mid).toArray().length) return [404]
+    this.drop(mid)
+    return [200]
+  }
+
+  /** Solo il creatore: passa il suo ruolo. Risposta: il suo codice nuovo di partecipante. */
+  async handOver(id, token, mid) {
+    const io = await this.who(id, token)
+    if (io?.mid !== CREATOR) return [403]
+    if (!this.sql.exec('SELECT 1 FROM membri WHERE mid = ?', mid).toArray().length) return [404]
+    return [200, JSON.stringify({ mid: this.handTo(mid) })]
   }
 
   /** Nuovo invito: `d` = impronta del segreto che sta nel link. */
@@ -726,6 +830,7 @@ export class Viaggio extends DurableObject {
   async team(id, token) {
     const io = await this.who(id, token)
     if (!io) return [403]
+    this.touch(io)
     this.headcount()
     return [
       200,
@@ -758,7 +863,7 @@ export class Viaggio extends DurableObject {
   async leave(id, token) {
     const io = await this.who(id, token)
     if (!io || io.mid === CREATOR) return [403]
-    this.sql.exec('DELETE FROM membri WHERE mid = ?', io.mid)
+    this.drop(io.mid)
     return [200]
   }
 
@@ -766,7 +871,8 @@ export class Viaggio extends DurableObject {
     const io = await this.who(id, token)
     if (!io || (nome === 'm' && io.mid !== CREATOR)) return [403]
     if (io.ruolo === 'base' && this.authorOf(nome) !== io.mid) return [403]
-    if (io.mid !== CREATOR) this.sql.exec('DELETE FROM autori WHERE nome = ?', nome)
+    // Tolta da chiunque: chi la rimette ne diventa l'autore.
+    this.sql.exec('DELETE FROM autori WHERE nome = ?', nome)
     const prima = this.weight(nome)
     const vecchia = this.inKV(nome)
     this.sql.exec('DELETE FROM pezzi WHERE nome = ?', nome)

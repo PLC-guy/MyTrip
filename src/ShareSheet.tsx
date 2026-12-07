@@ -3,7 +3,7 @@ import { useLiveQuery } from 'dexie-react-hooks'
 import { db, type Trip } from './db'
 import { fmtStamp } from './format'
 import Sheet from './Sheet'
-import { cancelInvites, canInvite, followLink, invite, MAX_TEAM, startSharing, stopSharing, teamInfo, useSyncStatus, type TeamInfo } from './sync'
+import { cancelInvites, canInvite, exclude, followLink, handOver, invite, MAX_TEAM, setRole, startSharing, stopSharing, teamInfo, useSyncStatus, type TeamInfo } from './sync'
 import { QrCode } from './Qr'
 
 /**
@@ -166,6 +166,8 @@ function Team({ trip }: { trip: Trip }) {
   const [working, setWorking] = useState(false)
   const [msg, setMsg] = useState<string>()
   const [round, setRound] = useState(0)
+  const [pick, setPick] = useState<string>()
+  const [ask, setAsk] = useState<'passa' | 'escludi'>()
   useEffect(() => {
     let alive = true
     teamInfo(trip.id).then(
@@ -206,18 +208,66 @@ function Team({ trip }: { trip: Trip }) {
   const may = canInvite(share)
   const full = info && info.people.length + info.pending >= MAX_TEAM
   const mine = Object.keys(share?.invites ?? {}).length
-  const names = info?.people.map((p) => (p.me ? `${p.name ?? 'tu'} (tu)` : (p.name ?? 'qualcuno senza nome'))) ?? []
+  const nameOf = (p: TeamInfo['people'][number]) => (p.me ? `${p.name ?? 'Tu'} (tu)` : (p.name ?? 'Qualcuno senza nome'))
+  // Fase 4: il creatore dà e toglie la modifica, esclude, passa il suo ruolo.
+  const boss = share?.role === 'owner'
+  const together = !!info && info.people.length > 1
+  const picked = info?.people.find((p) => p.mid === pick && !p.me)
 
   return (
     <>
       <h3>Viaggia insieme</h3>
       {may && <p className="small">Invita chi viaggia con te. Potrà aggiungere le sue foto al viaggio e vedere quelle di tutti.</p>}
-      {info && (
-        <p className="small">
-          Nel viaggio: {names.join(', ')}.
-          {info.pending > 0 && ` ${info.pending === 1 ? '1 invito in attesa' : `${info.pending} inviti in attesa`}.`}
-        </p>
+      {info && together && (
+        <div className="list" style={{ marginBottom: 10 }}>
+          {info.people.map((p) => (
+            <div key={p.mid}>
+              <span>
+                {nameOf(p)}
+                <br />
+                <span className="small">{p.ruolo === 'creatore' ? 'Ha creato il viaggio' : p.ruolo === 'modifica' ? 'Può modificare tutto' : 'Aggiunge le sue foto'}</span>
+              </span>
+              {boss && !p.me && (
+                <button className="btn ghost small-btn" style={{ width: 'auto' }} onClick={() => { setPick(pick === p.mid ? undefined : p.mid); setAsk(undefined) }}>
+                  {pick === p.mid ? 'Chiudi' : 'Cambia'}
+                </button>
+              )}
+            </div>
+          ))}
+        </div>
       )}
+      {info && info.pending > 0 && <p className="small">{info.pending === 1 ? '1 invito in attesa.' : `${info.pending} inviti in attesa.`}</p>}
+      {boss && picked && (
+        <div className="stack">
+          {!ask ? (
+            <>
+              <button className="btn" disabled={working} onClick={() => void run(() => setRole(trip.id, picked.mid, picked.ruolo === 'modifica' ? 'base' : 'modifica'))}>
+                {picked.ruolo === 'modifica' ? 'Togli la modifica' : 'Dai la modifica'}
+              </button>
+              <button className="btn ghost" disabled={working} onClick={() => setAsk('passa')}>Passa il ruolo di creatore</button>
+              <button className="btn danger" disabled={working} onClick={() => setAsk('escludi')}>Escludi dal viaggio</button>
+            </>
+          ) : ask === 'passa' ? (
+            <>
+              <p className="small" style={{ margin: 0 }}>
+                {picked.name ?? 'Questa persona'} diventa il creatore del viaggio. Tu resti nel viaggio e puoi ancora modificarlo, ma non dai più la modifica e non escludi nessuno.
+              </p>
+              <button className="btn" disabled={working} onClick={() => void run(async () => { await handOver(trip.id, picked.mid); setPick(undefined) })}>Passa il ruolo</button>
+              <button className="btn ghost" onClick={() => setAsk(undefined)}>Annulla</button>
+            </>
+          ) : (
+            <>
+              <p className="small" style={{ margin: 0 }}>
+                {picked.name ?? 'Questa persona'} non potrà più aggiungere foto né vedere le novità. Le sue foto restano nel viaggio. Sul suo telefono resta ciò che ha già.
+              </p>
+              <button className="btn danger" disabled={working} onClick={() => void run(async () => { await exclude(trip.id, picked.mid); setPick(undefined) })}>Escludi dal viaggio</button>
+              <button className="btn ghost" onClick={() => setAsk(undefined)}>Annulla</button>
+            </>
+          )}
+        </div>
+      )}
+      {boss && together && !picked && <p className="small">Chi può modificare cambia anche tappe, locali e foto degli altri, e invita altre persone.</p>}
+      {together && <p className="small">Chi non apre l'app per 30 giorni esce dal viaggio, le sue foto restano.</p>}
       {may && (
         <div className="stack">
           {link ? (

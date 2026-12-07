@@ -447,7 +447,10 @@ async function pushOnce(tripId: string): Promise<void> {
     // Cosa posso scrivere: un partecipante base le sue foto e tappe (o nuove)
     // e il suo nome. Le tappe degli altri cambiate qui (per esempio una mia
     // foto entrata in una loro tappa) le rimette a posto chi ha la modifica.
-    const mayWrite = (k: string) => !base || k === `m/${me.mid}` || ((k.startsWith('f/') || k.startsWith('s/')) && mineOrNew(k))
+    // ⚠️ Il nome del creatore nella scheda del viaggio: chi non lo sa ancora
+    // (il ruolo di creatore è appena passato, fase 4) non la manda, o lo
+    // cancellerebbe. Arriva con la scheda del nuovo creatore.
+    const mayWrite = (k: string) => (k === 't' && me.role === 'member' && me.by === undefined ? false : !base || k === `m/${me.mid}` || ((k.startsWith('f/') || k.startsWith('s/')) && mineOrNew(k)))
     const queue: { k: string; json: string | null; h: string }[] = []
     for (const [k, json] of want) {
       if (!mayWrite(k)) continue
@@ -558,7 +561,9 @@ async function pushOnce(tripId: string): Promise<void> {
     retryLater(tripId)
   } catch (e) {
     const closed = isRefused(e)
-    const error = closed && share.role === 'member' ? MEMBER_OUT : e instanceof Error ? e.message : String(e)
+    const error = closed && (share.role === 'member' || share.team) ? MEMBER_OUT : e instanceof Error ? e.message : String(e)
+    // Schede rifiutate una per una: forse il creatore mi ha tolto la modifica.
+    if (together && isStatus(e, 403) && !closed) void teamInfo(tripId).catch(() => {})
     // ⚠️ Si scrive solo se qualcosa è cambiato davvero (revisione di robustezza
     // D1, 2/11/2026): ogni scrittura sveglia `watch`, che dopo 4 s rifaceva il
     // giro, all'infinito, ricaricando ogni volta le stesse foto.
@@ -759,6 +764,49 @@ export async function cancelInvites(tripId: string): Promise<void> {
   await db.shares.update(tripId, { invites: undefined })
 }
 
+/**
+ * ⚠️ IL RUOLO DI CREATORE PASSA (fase 4): a mano dal creatore, o da solo
+ * quando il creatore non apre l'app da 30 giorni. Il server cambia solo chi è
+ * chi: il telefono se ne accorge qui e cambia la sua condivisione. Il creatore
+ * di prima diventa un partecipante con la modifica (codice nuovo, nome nella
+ * sua scheda `m/`). Il nuovo creatore scrive il suo nome nella scheda del
+ * viaggio. Le schede restano quelle: nessuno riscarica niente.
+ */
+async function becomeWho(share: Share, io: string, ruolo: 'base' | 'modifica' | undefined): Promise<Share> {
+  let patch: Partial<Share> | undefined
+  if (io === 'c' && share.role === 'member') patch = { role: 'owner', mid: undefined, ruolo: undefined, by: undefined, team: share.team ?? {} }
+  else if (io !== 'c' && share.role === 'owner') patch = { role: 'member', mid: io, ruolo: ruolo ?? 'modifica', note: undefined, team: share.team ?? {} }
+  else if (share.role === 'member' && ((ruolo && ruolo !== share.ruolo) || io !== share.mid)) patch = { mid: io, ...(ruolo ? { ruolo } : {}) }
+  if (!patch || !(await saveShare(share.tripId, share.id, patch))) return share
+  if (patch.role) void pushShare(share.tripId)
+  return { ...share, ...patch }
+}
+
+/** Solo il creatore: dà o toglie la modifica a un partecipante. */
+export async function setRole(tripId: string, mid: string, ruolo: 'base' | 'modifica'): Promise<void> {
+  const share = await db.shares.get(tripId)
+  if (share?.role !== 'owner') return
+  await call('POST', '/ruolo', share, asJson({ m: mid, r: ruolo }))
+}
+
+/** Solo il creatore: esclude un partecipante. Le sue foto restano nel viaggio. */
+export async function exclude(tripId: string, mid: string): Promise<void> {
+  const share = await db.shares.get(tripId)
+  if (share?.role !== 'owner') return
+  await call('POST', '/escludi', share, asJson({ m: mid }))
+}
+
+/** Solo il creatore: passa il suo ruolo. Da qui è un partecipante con la modifica. */
+export async function handOver(tripId: string, mid: string): Promise<void> {
+  const share = await db.shares.get(tripId)
+  if (share?.role !== 'owner') return
+  const r = await call('POST', '/passa', share, asJson({ m: mid }))
+  const got = (await r!.json()) as { mid: string }
+  // Il nome del nuovo creatore: quello che avevo per il suo codice.
+  await saveShare(tripId, share.id, { by: share.team?.[mid] })
+  await becomeWho(share, got.mid, 'modifica')
+}
+
 export interface TeamInfo {
   /** Chi c'è: nome (o undefined se non l'ha ancora mandato), ruolo, sono io. */
   people: { mid: string; name?: string; ruolo: 'creatore' | 'base' | 'modifica'; me: boolean }[]
@@ -766,15 +814,25 @@ export interface TeamInfo {
   pending: number
 }
 
-/** Chi c'è nel viaggio, dal server. Aggiorna anche il mio ruolo. */
+/**
+ * Chi c'è nel viaggio, dal server. Aggiorna anche il mio ruolo, e se il ruolo
+ * di creatore è passato a me (o da me a un altro) cambia la condivisione.
+ */
 export async function teamInfo(tripId: string): Promise<TeamInfo | undefined> {
-  const share = await db.shares.get(tripId)
-  if (!share?.v || (share.role !== 'owner' && share.role !== 'member')) return undefined
-  const r = await call('GET', '/membri', share)
-  if (!r) return undefined
-  const got = (await r.json()) as { io: string; m: [string, 'base' | 'modifica', number, number][]; i: [string, number][] }
+  let share = await db.shares.get(tripId)
+  if (!share?.v || (share.role !== 'owner' && share.role !== 'member') || isClosed(share) || share.ended) return undefined
+  let got: { io: string; m: [string, 'base' | 'modifica', number, number][]; i: [string, number][] }
+  try {
+    const r = await call('GET', '/membri', share)
+    if (!r) return undefined
+    got = await r.json()
+  } catch (e) {
+    // Fuori dal viaggio: escluso, o assente da 30 giorni (fase 4).
+    if (isRefused(e)) await db.shares.update(tripId, { error: share.role === 'member' || share.team ? MEMBER_OUT : LINK_CLOSED, closed: true })
+    throw e
+  }
   const mine = got.m.find((x) => x[0] === got.io)
-  if (share.role === 'member' && mine && mine[1] !== share.ruolo) await db.shares.update(tripId, { ruolo: mine[1] })
+  share = await becomeWho(share, got.io, mine?.[1])
   const pending = new Set(got.i.map((x) => x[0]))
   const invites = Object.fromEntries(Object.entries(share.invites ?? {}).filter(([d]) => pending.has(d)))
   if (Object.keys(invites).length !== Object.keys(share.invites ?? {}).length) await db.shares.update(tripId, { invites: Object.keys(invites).length ? invites : undefined })
@@ -1282,9 +1340,12 @@ async function stillHere(): Promise<void> {
     try {
       await call('POST', '/vivo', s)
     } catch (e) {
-      if (isStatus(e, 403)) await db.shares.update(s.tripId, { error: s.role === 'member' ? MEMBER_OUT : LINK_CLOSED, closed: true })
+      if (isStatus(e, 403)) await db.shares.update(s.tripId, { error: s.role === 'member' || s.team ? MEMBER_OUT : LINK_CLOSED, closed: true })
       else ok = false
+      continue
     }
+    // Viaggio insieme: il mio ruolo può essere cambiato (fase 4).
+    if (s.role === 'member' || s.team) await teamInfo(s.tripId).catch(() => {})
   }
   if (!ok) return
   try {
