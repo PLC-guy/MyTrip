@@ -234,6 +234,17 @@ export interface Share {
   notify?: { mode: 'each' | 'daily'; hour: number; sub: string }
   /** Solo owner: foto nuove il cui avviso a chi segue aspetta i nomi dei luoghi (sync.ts). */
   note?: { ids: string[]; since: number }
+  /**
+   * Solo owner: schede già sul server (fase 2, sync.ts) → [impronta, numero
+   * d'ordine]. Impronta vuota = scheda tolta, il server ne tiene il numero.
+   */
+  cards?: Record<string, [string, number]>
+  /** Solo follow: numero d'ordine dell'ultima scheda scaricata e messa a posto. */
+  seq?: number
+  /** Solo follow: tappe ricreate qui per foto arrivate senza la loro tappa (sync.ts). */
+  fill?: string[]
+  /** Solo owner: il server ha chiuso il link (per esempio scaduto). Si aspetta «Smetti di condividere». */
+  closed?: boolean
 }
 
 export const db = new Dexie('mytrip') as Dexie & {

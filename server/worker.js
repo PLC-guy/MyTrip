@@ -25,7 +25,11 @@
  *   quattro parti: un'iscrizione nuova poteva sparire. Ora una riga per
  *   telefono, e i riepiloghi li manda la sveglia del viaggio (`alarm`) invece
  *   di un elenco generale.
- * L'interfaccia verso l'app è la stessa di prima: l'app non è cambiata.
+ * SCHEDE (fase 2): il viaggio non sta più in un indice unico riscritto a ogni
+ * modifica, ma in schede cifrate con un numero d'ordine dato dal server
+ * (tabella `schede`, vedi `writeCards`). L'indice `m` e `v` restano per le
+ * app non ancora aggiornate e per i viaggi condivisi prima: si toglieranno
+ * nella fase 6.
  *
  * Leggere: chiunque conosca l'id (inutile senza la chiave). Scrivere e
  * cancellare: solo con il permesso di scrittura, che resta sul telefono di chi
@@ -121,6 +125,19 @@ const MOVE_PHOTOS = 20
 const MOVE_MS = 30_000
 /** Il viaggio sta vicino a chi segue da casa: chi viaggia carica da lontano, ma senza fretta. */
 const WHERE_HINT = 'weur'
+/**
+ * Schede (fase 2): una scheda cifrata al massimo SLICE (sta in una riga), un
+ * invio al massimo CARDS_BATCH schede e CARDS_BODY byte, una lettura si ferma
+ * verso CARDS_PAGE byte. Tetto per viaggio: MAX_CARDS schede vive.
+ */
+const CARDS_BATCH = 500
+const CARDS_BODY = 4 * 1024 * 1024
+const CARDS_PAGE = 2 * 1024 * 1024
+const MAX_CARDS = 20_000
+/** Nome di una scheda: `t`, oppure tipo e id (`s/…`, `r/…`, `f/…`). */
+const CARD_KEY = /^(t|[a-z]\/[A-Za-z0-9|_.:-]{1,100})$/
+/** «Nessun controllo di revisione» in un invio di schede. */
+const NO_BASE = 0xffffffff
 
 /** Errore con il suo codice HTTP, da mostrare senza dettagli interni. */
 class Refused extends Error {
@@ -197,6 +214,25 @@ export default {
         const { c } = await req.json()
         if (typeof c !== 'string' || c.length > 600) return reply('messaggio non valido', 400)
         return answer(await tripOf(env, m[1]).notify(m[1], bearer(req), c))
+      }
+
+      // SCHEDE (fase 2): `GET c?dopo=N` = le schede cambiate dopo il numero N,
+      // `POST c` = un gruppo di schede di chi viaggia. Formato a byte: vedi readCards.
+      if ((m = new RegExp(`^/s/${ID}/c$`).exec(path))) {
+        const trip = tripOf(env, m[1])
+        if (req.method === 'GET') {
+          const after = Number(new URL(req.url).searchParams.get('dopo') ?? '0')
+          if (!Number.isSafeInteger(after) || after < 0) return reply('non valido', 400)
+          const page = await trip.cards(m[1], after)
+          return page ? reply(page, 200, { 'Content-Type': 'application/octet-stream' }) : reply('non trovato', 404)
+        }
+        if (req.method !== 'POST') return reply('metodo non ammesso', 405)
+        const body = await req.arrayBuffer()
+        if (body.byteLength > CARDS_BODY) return reply('troppo grande', 413)
+        let done = await trip.writeCards(m[1], body, bearer(req), false)
+        if (done[0] === TO_CREATE) done = (await tooMany(env.RL, `nuovo:${ip}`)) ? [429] : await trip.writeCards(m[1], body, bearer(req), true)
+        if (done[0] === 200) ctx.waitUntil(counter(env).shareSeen(m[1]).catch(() => {}))
+        return reply(done[1] ?? TEXTS[done[0]] ?? 'errore', done[0], done[0] === 200 || done[0] === 409 ? { 'Content-Type': 'application/json' } : {})
       }
 
       const match = new RegExp(`^/s/${ID}(?:/(m|v|p/([A-Za-z0-9-]{1,64})))?$`).exec(path)
@@ -441,6 +477,127 @@ export class Viaggio extends DurableObject {
     return [200]
   }
 
+  // --- Schede (fase 2, «Viaggi insieme») ------------------------------------
+  //
+  // Al posto dell'indice unico (`m`), che si riscriveva intero a ogni modifica,
+  // il viaggio sta in tante schede cifrate: `t` (il viaggio), `s/<tappa>`,
+  // `r/<percorso>`, `f/<foto>` (i dati della foto, la miniatura resta `p/…`).
+  // Ogni scheda scritta riceve dal server un numero d'ordine (`seq`) che cresce
+  // sempre: chi segue chiede «le schede dopo il numero N» e riceve solo le
+  // novità. Una scheda tolta resta come riga vuota col suo numero, così anche
+  // chi segue la toglie. Il server non sa cosa c'è dentro: vede solo nomi,
+  // numeri e byte cifrati.
+  //
+  // Controllo di revisione: chi scrive manda per ogni scheda il numero che
+  // conosce (0 = «per me non esiste»). Se nel frattempo un altro l'ha cambiata,
+  // il gruppo intero è rifiutato (409) con i numeri attuali: prima si scarica,
+  // poi si manda. Con un solo viaggiatore (fase 2) non succede quasi mai.
+
+  /** Crea la tabella delle schede negli archivi nati prima della fase 2. */
+  cardsTable() {
+    if (!this.kt) {
+      this.sql.exec('CREATE TABLE IF NOT EXISTS schede (k TEXT PRIMARY KEY, seq INTEGER UNIQUE, dati BLOB)')
+      this.kt = true
+    }
+  }
+
+  /** Schede vive e loro peso: contati una volta, poi tenuti in memoria (come `tally`). */
+  cardsTally() {
+    if (!this.kc) this.kc = this.sql.exec('SELECT COUNT(*) AS n, COALESCE(SUM(LENGTH(dati)), 0) AS b FROM schede WHERE dati IS NOT NULL').one()
+    return this.kc
+  }
+
+  /**
+   * Le schede dopo il numero `after`, in ordine, fino a circa CARDS_PAGE byte.
+   * Risposta a byte: u32 ultimo numero del viaggio, u8 «ce ne sono altre»,
+   * poi per ogni scheda u16 lunghezza del nome, nome, u32 numero, i32
+   * lunghezza dei dati (-1 = tolta), dati. `null` = viaggio non condiviso.
+   */
+  async cards(id, after) {
+    if ((await this.status(id)) !== 'aperto') return null
+    this.cardsTable()
+    const parts = []
+    let size = 5
+    let more = 0
+    // Il cursore si ferma presto: si pagano solo le righe lette davvero.
+    for (const r of this.sql.exec('SELECT k, seq, dati FROM schede WHERE seq > ? ORDER BY seq', after)) {
+      const len = r.dati ? r.dati.byteLength : 0
+      if (parts.length && size + len > CARDS_PAGE) {
+        more = 1
+        break
+      }
+      const key = enc(r.k)
+      const head = new DataView(new ArrayBuffer(2 + key.length + 8))
+      head.setUint16(0, key.length)
+      new Uint8Array(head.buffer).set(key, 2)
+      head.setUint32(2 + key.length, r.seq)
+      head.setInt32(6 + key.length, r.dati ? len : -1)
+      parts.push(new Uint8Array(head.buffer))
+      if (r.dati) parts.push(new Uint8Array(r.dati))
+      size += head.byteLength + len
+    }
+    const top = new DataView(new ArrayBuffer(5))
+    top.setUint32(0, this.s.seq ?? 0)
+    top.setUint8(4, more)
+    return joinAll([new Uint8Array(top.buffer), ...parts]).buffer
+  }
+
+  /**
+   * Un gruppo di schede di chi viaggia. Corpo a byte: per ogni scheda u16
+   * lunghezza del nome, nome, u32 numero conosciuto (NO_BASE = nessun
+   * controllo), i32 lunghezza dei dati (-1 = togli), dati. Tutto il gruppo
+   * entra insieme o niente. Risposta: `{ s, q }` = ultimo numero e numero di
+   * ogni scheda, oppure 409 con `{ c: [[nome, numero attuale]] }`.
+   */
+  async writeCards(id, body, token, crea) {
+    const list = readCards(body)
+    if (!list) return [400, 'schede non valide']
+    const h = await digestOf(token)
+    if (!h) return [403]
+    if ((await this.status(id)) === 'ignoto') {
+      if (!crea) return [TO_CREATE]
+      if (!(await counter(this.env).born(id))) return [429]
+      if (!this.state()) this.create(id, 'nuovo', h)
+    }
+    if (!this.s || this.s.chiuso || this.s.permesso !== h) return [403]
+    // Da qui niente attese: il gruppo entra tutto insieme.
+    this.cardsTable()
+    const now = new Map()
+    for (const c of list) {
+      if (now.has(c.k)) continue
+      now.set(c.k, this.sql.exec('SELECT seq, LENGTH(dati) AS b FROM schede WHERE k = ?', c.k).toArray()[0] ?? null)
+    }
+    const conflicts = list.filter((c) => c.base !== NO_BASE && (now.get(c.k)?.seq ?? 0) !== c.base)
+    if (conflicts.length) return [409, JSON.stringify({ c: conflicts.map((c) => [c.k, now.get(c.k)?.seq ?? 0]) })]
+    const k = this.cardsTally()
+    let n = k.n
+    let b = k.b
+    for (const c of list) {
+      const was = now.get(c.k)
+      if (was?.b != null) {
+        n--
+        b -= was.b
+      }
+      if (c.data) {
+        n++
+        b += c.data.byteLength
+      }
+      now.set(c.k, { seq: 0, b: c.data ? c.data.byteLength : null })
+    }
+    if (n > MAX_CARDS || this.tally().b + b > MAX_BYTES) return [413]
+    let seq = this.s.seq ?? 0
+    const q = []
+    for (const c of list) {
+      seq++
+      this.sql.exec('INSERT INTO schede VALUES (?, ?, ?) ON CONFLICT(k) DO UPDATE SET seq = excluded.seq, dati = excluded.dati', c.k, seq, c.data ?? null)
+      q.push(seq)
+    }
+    this.set('seq', seq)
+    k.n = n
+    k.b = b
+    return [200, JSON.stringify({ s: seq, q })]
+  }
+
   async remove(id, nome, token) {
     if (!(await this.allowed(id, token))) return [403]
     const prima = this.weight(nome)
@@ -476,6 +633,9 @@ export class Viaggio extends DurableObject {
       this.sql.exec('DELETE FROM pezzi')
       this.sql.exec('DELETE FROM in_kv')
       this.sql.exec('DELETE FROM iscritti')
+      this.sql.exec('DROP TABLE IF EXISTS schede')
+      this.kt = false
+      this.kc = undefined
       this.set('versione', null)
       this.set('chiuso', Date.now())
       this.c = undefined
@@ -781,6 +941,44 @@ function concat(...parts) {
     i += p.length
   }
   return out
+}
+
+/** Come concat, ma per elenchi lunghi (una pagina di schede): niente argomenti sparsi. */
+function joinAll(parts) {
+  const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0))
+  let i = 0
+  for (const p of parts) {
+    out.set(p, i)
+    i += p.length
+  }
+  return out
+}
+
+/**
+ * Legge un gruppo di schede mandato da chi viaggia (formato in `writeCards`).
+ * `null` se non è valido: nomi strani, dati troppo grandi, troppe schede.
+ */
+function readCards(body) {
+  const view = new DataView(body)
+  const list = []
+  let i = 0
+  const dec = new TextDecoder()
+  try {
+    while (i < body.byteLength) {
+      const kl = view.getUint16(i)
+      const k = dec.decode(new Uint8Array(body, i + 2, kl))
+      const base = view.getUint32(i + 2 + kl)
+      const len = view.getInt32(i + 6 + kl)
+      i += 10 + kl
+      if (!CARD_KEY.test(k) || len < -1 || len > SLICE || i + Math.max(len, 0) > body.byteLength) return null
+      list.push({ k, base, data: len >= 0 ? body.slice(i, i + len) : null })
+      i += Math.max(len, 0)
+      if (list.length > CARDS_BATCH) return null
+    }
+  } catch {
+    return null
+  }
+  return list.length ? list : null
 }
 
 async function hkdf(salt, ikm, info, bytes) {

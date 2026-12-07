@@ -1,6 +1,6 @@
 import { liveQuery } from 'dexie'
 import { useSyncExternalStore } from 'react'
-import { asStored, db, toStored, type Photo, type Route, type Share, type Stop, type Trip } from './db'
+import { asStored, db, stopSummary, toStored, type Photo, type Route, type Share, type Stop, type Trip } from './db'
 import { decrypt, encrypt, fromB64url, randomB64url, sha256, toB64url } from './crypt'
 import { forgetThumbs } from './thumbUrl'
 import { getProfile } from './profile'
@@ -13,13 +13,19 @@ import { setBusy } from './update'
  * e vede le foto nuove man mano. Solo per i viaggi condivisi: gli altri non
  * lasciano mai il telefono, e senza condivisioni l'app non contatta il server.
  *
- * - Server: Cloudflare Worker + Workers KV (`server/worker.js`), che conserva
- *   solo dati cifrati (crypt.ts). La chiave sta nel link, dopo il «#».
- * - Sul server: un indice (viaggio, tappe, percorsi, elenco delle foto, gzip)
- *   e una miniatura per foto. Chi viaggia carica solo le foto nuove o cambiate
- *   (`Share.sent`) e l'indice solo se è cambiato (`Share.v` = impronta).
- * - Chi segue chiede prima la versione dell'indice (pochi byte): scarica
- *   l'indice solo se è cambiato, e solo le miniature che non ha.
+ * - Server: Cloudflare Worker + Durable Objects (`server/worker.js`), che
+ *   conserva solo dati cifrati (crypt.ts). La chiave sta nel link, dopo il «#».
+ * - ⚠️ SCHEDE (fase 2 di «Viaggi insieme», 7/12/2026). Sul server il viaggio
+ *   sta in schede cifrate una per una: `t` (viaggio e nome di chi viaggia),
+ *   `s/<tappa>`, `r/<percorso>`, `f/<foto>` (dati della foto), più una
+ *   miniatura per foto (`p/<foto>`). Chi viaggia manda solo le schede cambiate
+ *   (`Share.cards` = impronta e numero di ognuna) e le miniature nuove o
+ *   cambiate (`Share.sent`). Il server dà a ogni scheda scritta un numero
+ *   d'ordine: chi segue chiede «le schede dopo il numero N» (`Share.seq`) e
+ *   riceve solo le novità, poi scarica solo le miniature che non ha.
+ *   Prima c'era un indice unico (`m`) riscritto intero a ogni modifica: resta
+ *   solo per leggere i viaggi di chi non ha ancora aggiornato l'app
+ *   (`pullIndex`). Chi aggiorna manda le schede una volta, le miniature no.
  * - ⚠️ Niente invio in sottofondo su iOS: le novità partono con l'app aperta;
  *   senza rete si riprova al ritorno della connessione o al prossimo avvio.
  */
@@ -76,10 +82,28 @@ export function useSyncStatus(tripId: string): SyncStatus {
 
 function explain(status: number): string {
   // Link chiuso: per esempio scaduto dopo 30 giorni senza aprire l'app (`stillHere`).
-  if (status === 403) return "Il link non funziona più. Succede per esempio dopo 30 giorni senza aprire l'app. Smetti di condividere e ricomincia."
+  if (status === 403) return LINK_CLOSED
   if (status === 413) return 'Il viaggio è troppo grande per essere condiviso.'
   return 'Il server non risponde. Riprovo più tardi da solo.'
 }
+const LINK_CLOSED = "Il link non funziona più. Succede per esempio dopo 30 giorni senza aprire l'app. Smetti di condividere e ricomincia."
+
+/**
+ * Risposta d'errore del server, col suo codice: si decide sul codice, non sul
+ * testo (prima si confrontava il messaggio, che può cambiare).
+ */
+class ServerError extends Error {
+  readonly status: number
+  readonly body: string
+  constructor(status: number, body = '') {
+    super(explain(status))
+    this.status = status
+    this.body = body
+  }
+}
+const isStatus = (e: unknown, ...codes: number[]) => e instanceof ServerError && codes.includes(e.status)
+/** Link chiuso sul server: vecchie condivisioni avevano solo il testo dell'errore. */
+const isClosed = (share: Share) => !!share.closed || share.error === LINK_CLOSED
 
 async function call(method: 'GET' | 'PUT' | 'POST' | 'DELETE', path: string, share: Share, body?: Uint8Array<ArrayBuffer>, version?: string): Promise<Response | null> {
   let r: Response
@@ -97,8 +121,22 @@ async function call(method: 'GET' | 'PUT' | 'POST' | 'DELETE', path: string, sha
     throw new Error('Serve la connessione. Riprovo appena torna.')
   }
   if (r.status === 404 && method === 'GET') return null
-  if (!r.ok) throw new Error(explain(r.status))
+  if (!r.ok) throw new ServerError(r.status, r.status === 409 ? await r.text().catch(() => '') : '')
   return r
+}
+
+/**
+ * Aggiorna la condivisione solo se è ancora QUELLA del giro. Mentre un giro
+ * lavora, l'utente può smettere di condividere e ricominciare (id nuovo):
+ * scrivere lì i progressi del giro vecchio mescolerebbe due condivisioni.
+ */
+async function saveShare(tripId: string, id: string, patch: Partial<Share>): Promise<boolean> {
+  return db.transaction('rw', db.shares, async () => {
+    const now = await db.shares.get(tripId)
+    if (now?.id !== id) return false
+    await db.shares.update(tripId, patch)
+    return true
+  })
 }
 
 /**
@@ -146,6 +184,104 @@ async function getIndex(share: Share): Promise<Index | null> {
   return index
 }
 
+// --- Schede ------------------------------------------------------------------
+
+/** La scheda del viaggio: il viaggio senza copertina, e il nome di chi viaggia. */
+interface TripCard {
+  trip: Omit<Trip, 'coverImage'> & { coverImage?: undefined }
+  by?: string
+}
+interface Card {
+  k: string
+  seq: number
+  /** Contenuto decifrato; null = scheda tolta. */
+  value: unknown
+}
+
+/** Le schede lunghe (percorsi, diario) partono compresse: un byte in testa dice come. */
+const ZIP_FROM = 2000
+/** Una scheda cifrata deve stare in una riga del server (SLICE in worker.js). */
+const CARD_MAX = 1_000_000
+/** Un invio di schede: al massimo tante schede e tanti byte (il server ne accetta 500 e 4 MB). */
+const SEND_CARDS = 200
+const SEND_BYTES = 1_500_000
+
+const cardName = (share: Share, k: string) => `${share.id}/c/${k}`
+
+async function sealCard(share: Share, k: string, json: string): Promise<Uint8Array<ArrayBuffer>> {
+  const zip = json.length > ZIP_FROM
+  const body = zip ? await gzip(json) : new TextEncoder().encode(json)
+  const plain = new Uint8Array(1 + body.length)
+  plain[0] = zip ? 1 : 0
+  plain.set(body, 1)
+  return encrypt(share.key, plain, cardName(share, k))
+}
+
+async function openCard(share: Share, k: string, data: ArrayBuffer): Promise<unknown> {
+  let plain: Uint8Array<ArrayBuffer>
+  try {
+    plain = new Uint8Array(await decrypt(share.key, data, cardName(share, k)))
+  } catch {
+    throw new Error('Questo link non funziona. Chiedi a chi viaggia di mandartelo di nuovo.')
+  }
+  const body = plain.slice(1)
+  if (plain[0] === 1) return JSON.parse(await gunzip(body.buffer))
+  if (plain[0] === 0) return JSON.parse(new TextDecoder().decode(body))
+  throw new Error("Il viaggio viene da una versione più recente dell'app: aggiornala.")
+}
+
+/**
+ * Scarica le schede dopo il numero `after`, pagina dopo pagina. Restituisce
+ * le schede (in ordine) e l'ultimo numero del viaggio, o null se il viaggio
+ * non è più condiviso. Formato a byte: vedi `cards` in worker.js.
+ */
+async function fetchCards(share: Share, after: number): Promise<{ list: Card[]; top: number } | null> {
+  const list: Card[] = []
+  let top = after
+  for (;;) {
+    const r = await call('GET', `/c?dopo=${after}`, share)
+    if (!r) return null
+    const buf = await r.arrayBuffer()
+    const view = new DataView(buf)
+    top = view.getUint32(0)
+    const more = view.getUint8(4) === 1
+    let i = 5
+    const dec = new TextDecoder()
+    while (i < buf.byteLength) {
+      const kl = view.getUint16(i)
+      const k = dec.decode(new Uint8Array(buf, i + 2, kl))
+      const seq = view.getUint32(i + 2 + kl)
+      const len = view.getInt32(i + 6 + kl)
+      i += 10 + kl
+      list.push({ k, seq, value: len >= 0 ? await openCard(share, k, buf.slice(i, i + len)) : null })
+      i += Math.max(len, 0)
+      after = seq
+    }
+    if (!more) return { list, top }
+  }
+}
+
+/** Un gruppo di schede per il server: nome, numero conosciuto, dati (null = togli). */
+function packCards(items: { k: string; base: number; data: Uint8Array | null }[]): Uint8Array<ArrayBuffer> {
+  const enc = new TextEncoder()
+  const keys = items.map((x) => enc.encode(x.k))
+  const out = new Uint8Array(items.reduce((n, x, j) => n + 10 + keys[j].length + (x.data?.length ?? 0), 0))
+  const view = new DataView(out.buffer)
+  let i = 0
+  items.forEach((x, j) => {
+    view.setUint16(i, keys[j].length)
+    out.set(keys[j], i + 2)
+    view.setUint32(i + 2 + keys[j].length, x.base)
+    view.setInt32(i + 6 + keys[j].length, x.data ? x.data.length : -1)
+    i += 10 + keys[j].length
+    if (x.data) {
+      out.set(x.data, i)
+      i += x.data.length
+    }
+  })
+  return out
+}
+
 /** Un solo giro alla volta per viaggio; una richiesta arrivata a metà ne fa partire un altro alla fine. */
 const running = new Map<string, Promise<void>>()
 const again = new Set<string>()
@@ -182,10 +318,14 @@ async function pushOnce(tripId: string): Promise<void> {
   if (share?.role !== 'owner') return
   // Link chiuso sul server: non passa più niente, si aspetta «Smetti di
   // condividere». Senza questo un giro senza novità cancellava l'errore.
-  if (share.error === explain(403)) return
+  if (isClosed(share)) return
   const trip = await db.trips.get(tripId)
   if (!trip) return
+  // Solo sulla condivisione di questo giro (vedi `saveShare`).
+  const save = (patch: Partial<Share>) => saveShare(tripId, share.id, patch)
   const sent = { ...(share.sent ?? {}) }
+  const cards = { ...(share.cards ?? {}) }
+  let v = share.v
   let changed = false
   let note = share.note
   let busy = false
@@ -223,7 +363,7 @@ async function pushOnce(tripId: string): Promise<void> {
             await putPiece(share, `p/${b.id}`, await b.blob.arrayBuffer())
             sent[b.id] = b.blob.size
           } catch (e) {
-            if (!(e instanceof Error && e.message === explain(413))) throw e
+            if (!isStatus(e, 413)) throw e
             sent[b.id] = -b.blob.size
           }
           changed = true
@@ -231,29 +371,70 @@ async function pushOnce(tripId: string): Promise<void> {
       )
       // ⚠️ PROGRESSI SALVATI MAN MANO (revisione di robustezza D2, 2/11/2026)
       // Prima `sent` si salvava solo a fine giro: se iOS chiudeva l'app a metà
-      // della prima condivisione, il giro dopo ricaricava tutte le foto (ogni
-      // foto è una delle 1000 scritture al giorno del server). Questa scrittura
-      // sveglia `watch`: alla fine c'è un solo giro in più, che non trova niente
-      // da fare e non scrive.
-      await db.shares.update(tripId, { sent, note })
+      // della prima condivisione, il giro dopo ricaricava tutte le foto. Questa
+      // scrittura sveglia `watch`: alla fine c'è un solo giro in più, che non
+      // trova niente da fare e non scrive.
+      if (!(await save({ sent, note }))) return
     }
 
-    // L'indice, solo se è cambiato. Prima le foto, poi l'indice: chi segue
-    // non trova mai nell'elenco una foto che non è ancora sul server.
-    const index: Index = {
-      app: 'mytrip',
-      v: 1,
-      trip: { ...trip, coverImage: undefined },
-      stops,
-      routes,
-      photos: photos.filter((p) => !refused(p.id, p.thumb.size)).map((p) => ({ ...p, thumb: undefined, size: p.thumb.size })),
-      by: getProfile().name,
+    // SCHEDE: solo quelle cambiate (impronta diversa) e quelle da togliere.
+    // Prima le miniature, poi le schede delle foto: chi segue non trova mai
+    // una foto che non è ancora sul server. Prima le tappe, poi le foto, e le
+    // cose tolte per ultime: chi legge a metà invio trova sempre la tappa di
+    // ogni foto.
+    const want = new Map<string, string>()
+    want.set('t', JSON.stringify({ trip: { ...trip, coverImage: undefined }, by: getProfile().name } satisfies TripCard))
+    for (const s of stops) want.set(`s/${s.id}`, JSON.stringify(s))
+    for (const r of routes) want.set(`r/${r.id}`, JSON.stringify(r))
+    for (const p of photos) if (sent[p.id] === p.thumb.size) want.set(`f/${p.id}`, JSON.stringify({ ...p, thumb: undefined, size: p.thumb.size }))
+    const queue: { k: string; json: string | null; h: string }[] = []
+    for (const [k, json] of want) {
+      const h = await sha256(json)
+      if (cards[k]?.[0] !== h) queue.push({ k, json, h })
     }
-    const json = JSON.stringify(index)
-    const v = await sha256(json)
-    if (v !== share.v) {
+    const rank = (k: string) => 'frst'.indexOf(k[0])
+    const gone = Object.keys(cards)
+      .filter((k) => cards[k][0] && !want.has(k))
+      .sort((a, b) => rank(a) - rank(b))
+    for (const k of gone) queue.push({ k, json: null, h: '' })
+
+    let i = 0
+    let tries = 0
+    while (i < queue.length) {
       setStatus(tripId, { busy: true })
-      await putPiece(share, 'm', await gzip(json), v)
+      const group: { k: string; h: string; data: Uint8Array | null }[] = []
+      let bytes = 0
+      let end = i
+      while (end < queue.length && group.length < SEND_CARDS && bytes < SEND_BYTES) {
+        const c = queue[end++]
+        const data = c.json === null ? null : await sealCard(share, c.k, c.json)
+        // Scheda enorme (un percorso lunghissimo): non sta sul server, si salta.
+        // Chi segue vede il tratto in linea dritta.
+        if (data && data.length > CARD_MAX) continue
+        group.push({ k: c.k, h: c.h, data })
+        bytes += data?.length ?? 0
+      }
+      if (!group.length) {
+        i = end
+        continue
+      }
+      try {
+        const r = await call('POST', '/c', share, packCards(group.map((c) => ({ ...c, base: cards[c.k]?.[1] ?? 0 }))))
+        const { s, q } = (await r!.json()) as { s: number; q: number[] }
+        group.forEach((c, j) => (cards[c.k] = [c.h, q[j]]))
+        v = `c${s}`
+        changed = true
+        i = end
+        if (!(await save({ cards }))) return
+      } catch (e) {
+        // ⚠️ Il server ha un numero diverso da quello che conosco: per esempio
+        // un invio arrivato al server, ma il telefono si è chiuso prima di
+        // segnarlo. Con un solo viaggiatore (fase 2) le schede giuste sono le
+        // mie: prendo i numeri del server e rimando.
+        if (!isStatus(e, 409) || ++tries > 3) throw e
+        const { c } = JSON.parse((e as ServerError).body) as { c: [string, number][] }
+        for (const [k, seq] of c) cards[k] = ['', seq]
+      }
     }
 
     // Notifica per chi segue: solo foto NUOVE (non la prima condivisione, non le
@@ -278,7 +459,8 @@ async function pushOnce(tripId: string): Promise<void> {
     }
     if (JSON.stringify(note) !== JSON.stringify(share.note)) changed = true
 
-    // Foto tolte dal viaggio: via anche dal server.
+    // Miniature delle foto tolte dal viaggio: via anche dal server (dopo le
+    // loro schede, già tolte qui sopra).
     const keep = new Set(blobs.map((b) => b.id))
     for (const id of Object.keys(sent)) {
       if (keep.has(id)) continue
@@ -288,15 +470,16 @@ async function pushOnce(tripId: string): Promise<void> {
     }
     // ⚠️ Si scrive solo se qualcosa è cambiato: la scrittura sveglia `watch`,
     // che rifà un giro; quel giro non trova novità e si ferma lì.
-    if (changed || v !== share.v || share.error) await db.shares.update(tripId, { sent, v, note, at: Date.now(), error: undefined })
-    retryLater(tripId, undefined)
+    if (changed || v !== share.v || share.error) await save({ sent, cards, v, note, at: Date.now(), error: undefined })
+    retryLater(tripId)
   } catch (e) {
     const error = e instanceof Error ? e.message : String(e)
+    const closed = isStatus(e, 403)
     // ⚠️ Si scrive solo se qualcosa è cambiato davvero (revisione di robustezza
     // D1, 2/11/2026): ogni scrittura sveglia `watch`, che dopo 4 s rifaceva il
     // giro, all'infinito, ricaricando ogni volta le stesse foto.
-    if (changed || error !== share.error || JSON.stringify(note) !== JSON.stringify(share.note)) await db.shares.update(tripId, { sent, note, error })
-    retryLater(tripId, error)
+    if (changed || closed || error !== share.error || JSON.stringify(note) !== JSON.stringify(share.note)) await save({ sent, cards, note, error, ...(closed ? { closed } : {}) })
+    retryLater(tripId, e)
   } finally {
     if (busy) setBusy(false)
   }
@@ -310,11 +493,11 @@ async function pushOnce(tripId: string): Promise<void> {
  */
 const RETRY_MIN = [1, 5, 15, 30]
 const retries = new Map<string, { n: number; timer: ReturnType<typeof setTimeout> }>()
-function retryLater(tripId: string, error: string | undefined): void {
+function retryLater(tripId: string, error?: unknown): void {
   const cur = retries.get(tripId)
   clearTimeout(cur?.timer)
   retries.delete(tripId)
-  if (!error || error === explain(403) || error === explain(413)) return
+  if (!error || isStatus(error, 403, 413)) return
   const n = (cur?.n ?? -1) + 1
   const timer = setTimeout(() => void pushShare(tripId), RETRY_MIN[Math.min(n, RETRY_MIN.length - 1)] * 60_000)
   retries.set(tripId, { n, timer })
@@ -339,7 +522,7 @@ export async function stopSharing(tripId: string): Promise<void> {
     // rifiuta un id revocato, e la condivisione restava sul telefono per sempre,
     // col pulsante che sembrava non fare niente. Sul server non c'è più niente da
     // cancellare: si toglie solo da qui.
-    if (!(e instanceof Error && e.message === explain(403))) throw e
+    if (!isStatus(e, 403)) throw e
   }
   await db.shares.delete(tripId)
 }
@@ -360,9 +543,17 @@ export function parseFollowCode(text: string): { id: string; key: string } | und
 /** Inizia a seguire un viaggio; restituisce il suo id. */
 export async function follow(code: { id: string; key: string }): Promise<string> {
   const probe: Share = { tripId: '', role: 'follow', ...code }
-  const index = await getIndex(probe)
-  if (!index) throw new Error('Viaggio non trovato: forse non è più condiviso.')
-  const tripId = index.trip.id
+  const got = await fetchCards(probe, 0)
+  if (!got) throw new Error('Viaggio non trovato: forse non è più condiviso.')
+  const card = got.list.find((c) => c.k === 't')?.value as TripCard | null | undefined
+  let tripId = card?.trip?.id
+  if (!got.top) {
+    // Chi viaggia non ha ancora aggiornato l'app: c'è solo l'indice di prima.
+    const index = await getIndex(probe)
+    if (!index) throw new Error('Viaggio non trovato: forse non è più condiviso.')
+    tripId = index.trip.id
+  }
+  if (typeof tripId !== 'string' || !tripId) throw new Error('Viaggio non trovato: forse non è più condiviso.')
   const existing = await db.shares.get(tripId)
   if (existing?.role === 'owner') throw new Error('Questo viaggio lo stai condividendo tu.')
   // ⚠️ Un viaggio con lo stesso id già sul telefono e non seguito (per esempio
@@ -370,7 +561,13 @@ export async function follow(code: { id: string; key: string }): Promise<string>
   // cancellando le aggiunte (revisione del 1/11/2026, S2).
   if (!existing && (await db.trips.get(tripId))) throw new Error('Questo viaggio è già sul telefono, quindi non si può seguire.')
   await db.shares.put({ ...probe, tripId })
-  await pullShare(tripId)
+  // Il primo giro usa le schede appena scaricate invece di riscaricarle.
+  if (got.top) prefetched.set(tripId, got)
+  try {
+    await pullShare(tripId)
+  } finally {
+    prefetched.delete(tripId)
+  }
   const share = await db.shares.get(tripId)
   if (share?.error) throw new Error(share.error)
   return tripId
@@ -390,14 +587,172 @@ async function pullOnce(tripId: string): Promise<void> {
   // riprendersi lo stesso id sul server e mandare un viaggio falso, o vuoto, che
   // cancellerebbe la copia rimasta qui (revisione del 1/11/2026, S9).
   if (share.ended) return
+  const save = (patch: Partial<Share>) => saveShare(tripId, share.id, patch)
   // Chi viaggia ha smesso di condividere: da qui il viaggio vive solo su questo telefono.
-  const ended = () => db.shares.update(tripId, { ended: share.ended ?? Date.now(), error: ENDED })
+  const ended = () => save({ ended: share.ended ?? Date.now(), error: ENDED })
   try {
+    const after = share.seq ?? 0
+    const got = (after === 0 ? prefetched.get(tripId) : undefined) ?? (await fetchCards(share, after))
+    if (!got) return void (await ended())
+    // Nessuna scheda sul server: chi viaggia ha ancora l'app di prima.
+    if (!got.top) return await pullIndex(share, save, ended)
+    if (!got.list.length) {
+      if (share.error) await save({ error: undefined })
+      return
+    }
+    setStatus(tripId, { busy: true })
+    await applyCards(share, save, got, after === 0)
+  } catch (e) {
+    await save({ error: e instanceof Error ? e.message : String(e) })
+  }
+}
+
+/**
+ * Mette a posto sul telefono le schede arrivate. `full` = prima volta (o
+ * passaggio dall'indice di prima): ciò che non è nelle schede se ne va.
+ * Altrimenti arrivano solo le schede cambiate, e quelle tolte (valore null).
+ */
+async function applyCards(share: Share, save: (patch: Partial<Share>) => Promise<boolean>, got: { list: Card[]; top: number }, full: boolean): Promise<void> {
+  const tripId = share.tripId
+  const latest = new Map<string, unknown>()
+  for (const c of got.list) latest.set(c.k, c.value)
+  const tc = latest.get('t') as TripCard | null | undefined
+  if (full && !tc) throw new Error('Viaggio non trovato: forse non è più condiviso.')
+  if (tc && tc.trip?.id !== tripId) throw new Error('Il link non corrisponde a questo viaggio.')
+
+  // Il nome della scheda decide id e viaggio, non il contenuto.
+  const up = { s: [] as Stop[], r: [] as Route[], f: [] as PhotoMeta[] }
+  const down = { s: [] as string[], r: [] as string[], f: [] as string[] }
+  for (const [k, value] of latest) {
+    const type = k[0] as 's' | 'r' | 'f'
+    if (k[1] !== '/' || !(type in up)) continue
+    const id = k.slice(2)
+    if (value === null) down[type].push(id)
+    else if (value && typeof value === 'object') (up[type] as object[]).push({ ...value, id, tripId })
+  }
+  // ⚠️ Ogni scheda deve essere di QUESTO viaggio, e non può prendere il posto
+  // (né togliere) una scheda di un altro viaggio del telefono (revisione, S2).
+  const tables = { s: 'stops', r: 'routes', f: 'photos' } as const
+  for (const type of ['s', 'r', 'f'] as const) {
+    const ids = [...up[type].map((x) => x.id), ...down[type]]
+    const bad = new Set((await db[tables[type]].bulkGet(ids)).flatMap((x) => (x && x.tripId !== tripId ? [x.id] : [])))
+    ;(up[type] as { id: string }[]) = up[type].filter((x) => !bad.has(x.id))
+    down[type] = down[type].filter((id) => !bad.has(id))
+  }
+
+  const local = await db.photos.where('tripId').equals(tripId).toArray()
+  const localStops = await db.stops.where('tripId').equals(tripId).primaryKeys()
+  const localRoutes = await db.routes.where('tripId').equals(tripId).primaryKeys()
+  const old = await db.trips.get(tripId)
+  const ids = (list: { id: string }[]) => new Set(list.map((x) => x.id))
+  const stopsUp = ids(up.s)
+  const routesUp = ids(up.r)
+  const photosUp = ids(up.f)
+  // Prima volta: se ne va ciò che non è nelle schede. Poi: solo le schede tolte.
+  const stopGone = full ? localStops.filter((id) => !stopsUp.has(id)) : down.s
+  const routeGone = full ? localRoutes.filter((id) => !routesUp.has(id)) : down.r
+  const photoGone = full ? local.filter((p) => !photosUp.has(p.id)).map((p) => p.id) : down.f
+
+  // ⚠️ UNA FOTO SENZA TAPPA RICREA LA SUA TAPPA. Chi viaggia manda le tappe
+  // prima delle foto, quindi non dovrebbe succedere; ma una foto senza tappa
+  // sparirebbe all'avvio (`dropOrphanPhotos`) e non tornerebbe più, perché il
+  // numero d'ordine è già andato avanti. La tappa ricreata è «di riserva»
+  // (`Share.fill`): se poi arriva la scheda vera prende il suo posto, se
+  // resta senza foto si toglie.
+  const fill = new Set(share.fill ?? [])
+  for (const id of [...stopsUp, ...stopGone]) fill.delete(id)
+  const have = new Map(local.map((p) => [p.id, p]))
+  const goneSet = new Set(photoGone)
+  const finalStops = new Set([...localStops.filter((id) => !stopGone.includes(id)), ...stopsUp])
+  const finalPhotos = [...local.filter((p) => !goneSet.has(p.id) && !photosUp.has(p.id)), ...up.f]
+  const lost = new Map<string, Pick<Photo, 'lat' | 'lon' | 'time' | 'taken'>[]>()
+  for (const p of finalPhotos) if (!finalStops.has(p.stopId)) lost.set(p.stopId, [...(lost.get(p.stopId) ?? []), p])
+  for (const [id, list] of lost) {
+    up.s.push({ id, tripId, ...stopSummary(list) })
+    fill.add(id)
+  }
+
+  // Foto che ho già con la stessa miniatura: si aggiornano solo i dati, e solo
+  // se sono cambiati. Le altre aspettano la miniatura.
+  const sameMeta = (a: Photo, b: PhotoMeta) => JSON.stringify({ ...a, thumb: undefined }) === JSON.stringify(withoutSize(b))
+  const moved = await Promise.all(
+    up.f.flatMap((p) => {
+      const mine = have.get(p.id)
+      return mine && mine.thumb.size === p.size && !sameMeta(mine, p) ? [toStored(mine.thumb).then((thumb) => ({ ...mine, ...withoutSize(p), thumb }))] : []
+    }),
+  )
+  const needed = up.f.filter((p) => have.get(p.id)?.thumb.size !== p.size)
+
+  // Immagini già qui che si riscrivono: in byte PRIMA della transazione (db.ts).
+  const sameCover = tc && old?.coverImageId && old.coverImageId === tc.trip.coverImageId
+  const cover = sameCover && old.coverImage ? await toStored(old.coverImage) : undefined
+  await db.transaction('rw', [db.trips, db.stops, db.routes, db.photos], async () => {
+    if (tc) await db.trips.put({ ...tc.trip, id: tripId, coverImage: cover })
+    await db.stops.bulkDelete(stopGone)
+    await db.stops.bulkPut(up.s)
+    await db.routes.bulkDelete(routeGone)
+    await db.routes.bulkPut(up.r)
+    forgetThumbs(photoGone)
+    await db.photos.bulkDelete(photoGone)
+    await db.photos.bulkPut(moved)
+  })
+
+  if (needed.some((p) => !have.has(p.id))) await save({ news: Date.now() })
+  let missing = 0
+  for (let i = 0; i < needed.length; i += PARALLEL) {
+    setStatus(tripId, { busy: true, done: i, total: needed.length })
+    const got = await Promise.all(
+      needed.slice(i, i + PARALLEL).map(async (p): Promise<Photo | undefined> => {
+        const data = await getPiece(share, `p/${p.id}`)
+        return data ? { ...withoutSize(p), thumb: asStored(data) } : undefined
+      }),
+    )
+    const ok = got.filter((p): p is Photo => !!p)
+    missing += got.length - ok.length
+    forgetThumbs(ok.map((p) => p.id))
+    await db.photos.bulkPut(ok)
+  }
+
+  const coverId = tc?.trip.coverImageId
+  if (tc && coverId && !(old?.coverImageId === coverId && old.coverImage)) {
+    const data = await getPiece(share, `p/${coverId}`)
+    if (data) {
+      forgetThumbs([coverId])
+      await db.trips.update(tripId, { coverImage: asStored(data) })
+    }
+  }
+  // Tappe di riserva rimaste senza foto: la foto è tornata nella sua tappa vera.
+  for (const id of fill) {
+    if (await db.photos.where('stopId').equals(id).count()) continue
+    if ((await db.stops.get(id))?.tripId === tripId) await db.stops.delete(id)
+    fill.delete(id)
+  }
+  // Numero segnato solo a lavoro finito: se manca una miniatura, il prossimo
+  // giro riparte dallo stesso numero e la riprova.
+  const done = missing === 0
+  await save({
+    seq: done ? got.top : share.seq,
+    v: done ? `c${got.top}` : share.v,
+    at: Date.now(),
+    error: undefined,
+    ended: undefined,
+    fill: fill.size ? [...fill] : undefined,
+    ...(tc ? { by: tc.by } : {}),
+  })
+}
+
+/**
+ * Viaggio condiviso da chi ha ancora l'app di prima: un indice unico (`m`) e
+ * la sua versione (`v`). Si toglierà nella fase 6.
+ */
+async function pullIndex(share: Share, save: (patch: Partial<Share>) => Promise<boolean>, ended: () => Promise<boolean>): Promise<void> {
+  const tripId = share.tripId
+  {
     const r = await call('GET', '/v', share)
     if (!r) return void (await ended())
     const v = await r.text()
     if (v === share.v) {
-      if (share.error) await db.shares.update(tripId, { error: undefined })
+      if (share.error) await save({ error: undefined })
       return
     }
     setStatus(tripId, { busy: true })
@@ -447,7 +802,7 @@ async function pullOnce(tripId: string): Promise<void> {
 
     const sizes = new Map(local.map((p) => [p.id, p.thumb.size]))
     const todo = index.photos.filter((p) => sizes.get(p.id) !== p.size)
-    if (todo.some((p) => !sizes.has(p.id))) await db.shares.update(tripId, { news: Date.now() })
+    if (todo.some((p) => !sizes.has(p.id))) await save({ news: Date.now() })
     for (let i = 0; i < todo.length; i += PARALLEL) {
       setStatus(tripId, { busy: true, done: i, total: todo.length })
       const got = await Promise.all(
@@ -471,11 +826,12 @@ async function pullOnce(tripId: string): Promise<void> {
     }
     // Versione segnata solo a lavoro finito: se qualcosa è mancato, si riprova al prossimo giro.
     const complete = (await db.photos.where('tripId').equals(tripId).count()) === index.photos.length
-    await db.shares.update(tripId, { v: complete ? v : undefined, at: Date.now(), error: undefined, ended: undefined, by: index.by })
-  } catch (e) {
-    await db.shares.update(tripId, { error: e instanceof Error ? e.message : String(e) })
+    await save({ v: complete ? v : undefined, at: Date.now(), error: undefined, ended: undefined, by: index.by })
   }
 }
+
+/** Schede scaricate da `follow`, riusate dal primo giro: niente doppio scaricamento. */
+const prefetched = new Map<string, { list: Card[]; top: number }>()
 
 function withoutSize(p: PhotoMeta): Omit<Photo, 'thumb'> {
   const copy: Partial<PhotoMeta> = { ...p }
@@ -592,7 +948,7 @@ async function retryLeaves(): Promise<void> {
       else if (s.notify) await call('DELETE', `/sub/${s.notify.sub}`, s)
     } catch (e) {
       // Già revocato (403): non c'è più niente da togliere. Altrimenti si riprova.
-      if (!(e instanceof Error && e.message === explain(403))) continue
+      if (!isStatus(e, 403)) continue
     }
     saveLeaveQueue(leaveQueue().filter((x) => x.id !== s.id))
   }
@@ -624,7 +980,7 @@ async function stillHere(): Promise<void> {
     try {
       await call('POST', '/vivo', s)
     } catch (e) {
-      if (e instanceof Error && e.message === explain(403)) await db.shares.update(s.tripId, { error: e.message })
+      if (isStatus(e, 403)) await db.shares.update(s.tripId, { error: LINK_CLOSED, closed: true })
       else ok = false
     }
   }
